@@ -1849,15 +1849,16 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("validate", &kv::HostMemBackingConfig::validate) DEF_COPY(kv::HostMemBackingConfig);
 
     nb::class_<kv::DiskCacheTierConfig>(m, "DiskCacheTierConfig")
-        .def(nb::init<size_t, std::string, int, bool, bool, float>(), nb::arg("quota"), nb::arg("path"),
+        .def(nb::init<size_t, std::string, int, bool, bool, float, int64_t>(), nb::arg("quota"), nb::arg("path"),
             nb::arg("num_io_threads") = 0, nb::arg("keep_copy_after_restore") = false, nb::arg("write_through") = false,
-            nb::arg("protected_copy_fraction") = 1.0F)
+            nb::arg("protected_copy_fraction") = 1.0F, nb::arg("write_behind_bytes") = int64_t{0})
         .def_rw("quota", &kv::DiskCacheTierConfig::quota)
         .def_rw("path", &kv::DiskCacheTierConfig::path)
         .def_rw("num_io_threads", &kv::DiskCacheTierConfig::numIoThreads)
         .def_rw("keep_copy_after_restore", &kv::DiskCacheTierConfig::keepCopyAfterRestore)
         .def_rw("write_through", &kv::DiskCacheTierConfig::writeThrough)
         .def_rw("protected_copy_fraction", &kv::DiskCacheTierConfig::protectedCopyFraction)
+        .def_rw("write_behind_bytes", &kv::DiskCacheTierConfig::writeBehindBytes)
         .def_prop_ro("tier", &kv::DiskCacheTierConfig::tier)
         .def("validate", &kv::DiskCacheTierConfig::validate) DEF_COPY(kv::DiskCacheTierConfig);
 
@@ -2552,6 +2553,69 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         "delay_background_disk_writes_for_testing",
         [](double seconds) { kv::delayBackgroundDiskWritesForTesting(seconds); }, nb::arg("seconds"),
         "The async disk I/O pool starts a background write piece only once it has been queued for `seconds`.");
+    mIntrospection.def(
+        "disk_io_write_cap_stats_for_testing",
+        [](bool reset)
+        {
+            kv::DiskIoWriteCapStats const stats = kv::diskIoWriteCapStatsForTesting(reset);
+            nb::dict out;
+            out["threads"] = stats.threads;
+            out["max_writers"] = stats.maxWriters;
+            out["peak_writers"] = stats.peakWriters;
+            out["reads_past_capped_writes"] = stats.readsPastCappedWrites;
+            out["expired_write_holds"] = stats.expiredWriteHolds;
+            return out;
+        },
+        nb::arg("reset") = false, "Return async disk I/O writer concurrency cap statistics.");
+    mIntrospection.def(
+        "set_disk_io_max_write_threads_for_testing",
+        [](size_t maxWriters) { return kv::setDiskIoMaxWriteThreadsForTesting(maxWriters); }, nb::arg("max_writers"),
+        "Set the maximum number of concurrent async disk write workers (0: unlimited).");
+    mIntrospection.def(
+        "hold_disk_write_pieces_for_testing", [](double seconds) { kv::holdDiskWritePiecesForTesting(seconds); },
+        nb::arg("seconds"),
+        "Hold async disk write pieces before writing for up to `seconds` (0: release immediately).");
+    mIntrospection.def(
+        "disk_write_behind_pages_for_testing", []() { return kv::diskWriteBehindPagesForTesting(); },
+        "Number of pages currently held in disk write-behind staging.");
+    mIntrospection.def(
+        "disk_write_behind_stats_for_testing",
+        [](bool reset)
+        {
+            kv::DiskWriteBehindStats const stats = kv::diskWriteBehindStatsForTesting(reset);
+            nb::dict out;
+            out["process_capacity_bytes"] = stats.processCapacityBytes;
+            out["logical_reserved_bytes"] = stats.logicalReservedBytes;
+            out["live_allocated_bytes"] = stats.liveAllocatedBytes;
+            out["allocating_bytes"] = stats.allocatingBytes;
+            out["free_bytes"] = stats.freeBytes;
+            out["releasing_bytes"] = stats.releasingBytes;
+            out["peak_physical_bytes"] = stats.peakPhysicalBytes;
+            out["buffer_allocations"] = stats.bufferAllocations;
+            out["buffer_reuses"] = stats.bufferReuses;
+            out["staged_pages"] = stats.stagedPages;
+            out["failed_pages"] = stats.failedPages;
+            out["tracked_pages"] = stats.trackedPages;
+            out["active_positive_instances"] = stats.activePositiveInstances;
+            out["flush_permanent_failures"] = stats.flushPermanentFailures;
+            out["rejected_failed_reads"] = stats.rejectedFailedReads;
+            return out;
+        },
+        nb::arg("reset") = false, "Return disk write-behind staging, buffer-pool, quota, and failure statistics.");
+    mIntrospection.def(
+        "disk_write_behind_process_capacity_bytes", []() { return kv::diskWriteBehindProcessCapacityBytes(); },
+        "Active process-wide disk write-behind staging cap in bytes (0 when unconfigured or disabled).");
+    mIntrospection.def(
+        "set_disk_write_behind_for_testing", [](size_t bytes) { kv::setDiskWriteBehindForTesting(bytes); },
+        nb::arg("bytes"),
+        "Override the process-wide disk write-behind staging cap in bytes (0: off, resets process cap).");
+    mIntrospection.def(
+        "delay_disk_write_behind_flushes_for_testing",
+        [](double seconds) { kv::delayDiskWriteBehindFlushesForTesting(seconds); }, nb::arg("seconds"),
+        "Delay write-behind flushes by `seconds` (0: no delay).");
+    mIntrospection.def(
+        "wait_for_disk_io_for_testing", []() { kv::waitForDiskIo(); }, nb::call_guard<nb::gil_scoped_release>(),
+        "Wait until the process-wide async disk I/O pool has no queued or running work.");
 
     nb::class_<EventManagerTestBlock>(mIntrospection, "TestBlock").def("close", &EventManagerTestBlock::close);
 
