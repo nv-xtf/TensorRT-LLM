@@ -74,7 +74,10 @@ from tensorrt_llm.llmapi.utils import \
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import CpType
 from tensorrt_llm.metrics.perf import PerfMetricsCollector
-from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
+from tensorrt_llm.runtime.kv_cache_manager_v2 import (CorruptedError,
+                                                      DiskPageFailedError,
+                                                      OutOfPagesError,
+                                                      poison_reason)
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import \
     host_profiler_context
 
@@ -868,6 +871,8 @@ class BatchState:
 class BatchStatePP(BatchState):
     microbatch_id: int = -1
     relay_error: Optional[str] = None
+    disk_poison_error: Optional[str] = None
+    disk_poison_settled: bool = False
     # The guided decoder failures of this microbatch. Only the last PP rank
     # has a guided decoder; the sample-state relay carries them to the other
     # ranks, so every rank fails them when it handles the microbatch.
@@ -1691,6 +1696,23 @@ class PyExecutor:
             and self.kv_cache_manager.inforward_snapshot_rows > 0)
         cross_kv_cache_manager = self.resource_manager.resource_managers.get(
             ResourceManagerType.CROSS_KV_CACHE_MANAGER)
+        self._check_kv_cache_disk_poison = any(
+            isinstance(manager, KVCacheManagerV2)
+            and getattr(manager, "has_disk_tier", False) for manager in (
+                self.kv_cache_manager,
+                self.draft_kv_cache_manager,
+                cross_kv_cache_manager,
+            ))
+        self._sync_kv_cache_disk_poison_tp = (self._check_kv_cache_disk_poison
+                                              and getattr(
+                                                  self.dist, "tp_size", 1) > 1
+                                              and not self.enable_attention_dp)
+        self._sync_kv_cache_disk_poison_cp = (self._check_kv_cache_disk_poison
+                                              and getattr(
+                                                  self.dist, "cp_size", 1) > 1)
+        self._pending_disk_error: Optional[BaseException] = None
+        self._last_forward_step_failed = False
+        self._last_forward_step_completed_gpu_forward = False
         self.track_unique_tokens = self._should_track_unique_tokens(
             self.kv_cache_manager,
             self.draft_kv_cache_manager,
@@ -1886,6 +1908,7 @@ class PyExecutor:
         # schedule handle for PP to propagate the first PP rank's schedule result
         self.send_schedule_handles = [None] * self.num_micro_batches
         self.send_expected_batch_num_handles = [None] * self.num_micro_batches
+        self.send_disk_poison_handles = [None] * self.num_micro_batches
         self.unhandled_batch_counter = 0
         self.pp_scheduler_max_retry_count = int(
             os.environ.get("TLLM_PP_SCHEDULER_MAX_RETRY_COUNT", 10))
@@ -2918,15 +2941,32 @@ class PyExecutor:
             # can complete.
             self._publish_responses_and_terminate(responses,
                                                   requests_to_terminate)
+        elif getattr(self, "_has_stage_disk_poison_sync", False) is True:
+            self._terminate_requests_deferring_disk_poison(
+                requests_to_terminate)
         else:
             self._terminate_requests(requests_to_terminate)
+
+    def _terminate_requests_deferring_disk_poison(
+            self, requests: Iterable[LlmRequest]) -> None:
+        """Terminate requests, deferring CorruptedError to the next stage vote."""
+        try:
+            self._terminate_requests(requests)
+        except CorruptedError as e:
+            if getattr(self, "_has_stage_disk_poison_sync", False) is not True:
+                raise
+            if getattr(self, "_pending_disk_error", None) is None:
+                self._pending_disk_error = e
 
     def _publish_responses_and_terminate(
             self, responses: list[tuple[int, LlmResponse]],
             requests: Iterable[LlmRequest]) -> None:
         """Publish at the caller's collective boundary before removing routing."""
         self._enqueue_responses(responses)
-        self._terminate_requests(requests)
+        if getattr(self, "_has_stage_disk_poison_sync", False) is True:
+            self._terminate_requests_deferring_disk_poison(requests)
+        else:
+            self._terminate_requests(requests)
 
     def _merge_pending_transfer_responses(self) -> bool:
         """Defer the buffered responses to the next _enqueue_responses call.
@@ -6016,6 +6056,9 @@ class PyExecutor:
                 self.wait_on_pp_send_handles(self.send_schedule_handles, i)
                 self.wait_on_pp_send_handles(
                     self.send_expected_batch_num_handles, i)
+                if getattr(self, "send_disk_poison_handles", None) is not None:
+                    self.wait_on_pp_send_handles(self.send_disk_poison_handles,
+                                                 i)
             except Exception:
                 # PP send handles may be in a broken state after an
                 # event-loop crash. Log and continue; the waiters have
@@ -6405,10 +6448,16 @@ class PyExecutor:
                 previous_batch = self.previous_batch
                 if batch_state is not None:
                     self.previous_batch = batch_state
-                if (self.dist.is_last_pp_rank
-                        or can_queue) and previous_batch is not None:
+                if (self.dist.is_last_pp_rank or can_queue or
+                    (self._check_kv_cache_disk_poison and previous_batch
+                     is not None and not previous_batch.disk_poison_settled)
+                    ) and previous_batch is not None:
                     with nvtx_range("sync_previous_sampler_event"):
                         previous_batch.sample_state.sampler_event.synchronize()
+                if (self._check_kv_cache_disk_poison
+                        and previous_batch is not None
+                        and not previous_batch.disk_poison_settled):
+                    self._settle_pp_disk_poison(previous_batch)
 
                 # Stage 2: Enqueue sample state for executed batch to ring broadcast it in background thread asynchronously.
                 # send/recv chain: (pp_size - 1) -> 0 -> 1 -> ... -> (pp_size - 2)
@@ -6872,6 +6921,44 @@ class PyExecutor:
             return
         raise ValueError(f"unknown MNNVL checkpoint action '{action}'")
 
+    def _settle_pp_disk_poison(self, batch_state: BatchStatePP) -> None:
+        """Aggregate disk KV poison along PP stages 0 -> ... -> pp_size - 1.
+
+        Runs on the executor thread in Stage 1.2 after ``batch_state``'s sampler
+        event has synchronized on every PP stage and strictly before Stage 2
+        hands ``batch_state`` to the sample-state return ring (including the
+        async broadcast thread queue). Uses dedicated ``send_disk_poison_handles``
+        and ``PPCommTag.DISK_POISON``, bound to ``(microbatch_id, iter_id)``.
+        """
+        stage_error = self._check_kv_cache_disk_poison_after_sample()
+        upstream_error: Optional[str] = None
+        if not self.dist.is_first_pp_rank:
+            with nvtx_range("recv_pp_disk_poison"):
+                recv_mb_id, recv_iter_id, upstream_error = (
+                    self.dist.recv_object(
+                        src=self.dist.prev_pp_rank,
+                        tag=PPCommTag.DISK_POISON,
+                    ))
+            if (recv_mb_id != batch_state.microbatch_id
+                    or recv_iter_id != batch_state.iter_id):
+                raise RuntimeError(
+                    "PP disk poison message mismatch: expected "
+                    f"(mb={batch_state.microbatch_id}, iter={batch_state.iter_id}), "
+                    f"got (mb={recv_mb_id}, iter={recv_iter_id})")
+        combined_error = upstream_error or stage_error
+        if not self.dist.is_last_pp_rank:
+            mb = batch_state.microbatch_id
+            self.wait_on_pp_send_handles(self.send_disk_poison_handles, mb)
+            with nvtx_range("send_pp_disk_poison"):
+                self.send_disk_poison_handles[mb] = self.dist.isend_object(
+                    (mb, batch_state.iter_id, combined_error),
+                    dest=self.dist.next_pp_rank,
+                    tag=PPCommTag.DISK_POISON,
+                )
+        else:
+            batch_state.disk_poison_error = combined_error
+        batch_state.disk_poison_settled = True
+
     def _ring_broadcast_sample_state(
         self,
         executed_batch: Optional[BatchStatePP],
@@ -6883,23 +6970,35 @@ class PyExecutor:
         microbatch_id = executed_batch.microbatch_id
         sample_state = executed_batch.sample_state
         requests = sample_state.requests
+        check_disk_poison = getattr(self, "_check_kv_cache_disk_poison",
+                                    False) is True
 
         if self.dist.is_last_pp_rank:
+            if check_disk_poison and executed_batch.disk_poison_error is None:
+                executed_batch.disk_poison_error = poison_reason()
             # The other ranks only get the host part of the state; the sampler
             # completes it with what they need of the step before it leaves.
-            stream = self._beam_relay_stream
-            if stream is not None and sample_state.sampler_event is not None:
-                sample_state.sampler_event.synchronize()
-            relay_context = torch.cuda.stream(
-                stream) if stream is not None else nullcontext()
-            with relay_context:
-                try:
-                    self.sampler.prepare_pp_relay(sample_state)
-                except Exception as exc:
-                    logger.error(traceback.format_exc())
-                    executed_batch.relay_error = (
-                        "Preparing the sample-state relay on the last pipeline rank failed: "
-                        f"{type(exc).__name__}: {exc}")
+            if executed_batch.disk_poison_error is None:
+                stream = self._beam_relay_stream
+                if stream is not None and sample_state.sampler_event is not None:
+                    sample_state.sampler_event.synchronize()
+                relay_context = torch.cuda.stream(
+                    stream) if stream is not None else nullcontext()
+                with relay_context:
+                    try:
+                        self.sampler.prepare_pp_relay(sample_state)
+                    except Exception as exc:
+                        logger.error(traceback.format_exc())
+                        if check_disk_poison:
+                            late_reason = poison_reason()
+                            if late_reason is not None:
+                                executed_batch.disk_poison_error = late_reason
+                        if executed_batch.disk_poison_error is None:
+                            executed_batch.relay_error = (
+                                "Preparing the sample-state relay on the last pipeline rank failed: "
+                                f"{type(exc).__name__}: {exc}")
+                if check_disk_poison and executed_batch.disk_poison_error is None:
+                    executed_batch.disk_poison_error = poison_reason()
             # The loop synchronized this batch's sampler before relaying it,
             # so its capturable guided decoder failures are complete; they
             # ride the relay with the others.
@@ -6909,15 +7008,19 @@ class PyExecutor:
         else:
             # Receive tokens from previous pp rank (w.r.t model forward direction)
             with nvtx_range("recv_sample_state"):
-                (sample_state.host, py_result_diffs,
-                 executed_batch.guided_decoder_failures,
-                 executed_batch.relay_error) = self.dist.recv_object(
-                     src=self.dist.prev_pp_rank,
-                     tag=tag,
-                 )
+                payload = self.dist.recv_object(
+                    src=self.dist.prev_pp_rank,
+                    tag=tag,
+                )
+            (sample_state.host, py_result_diffs,
+             executed_batch.guided_decoder_failures,
+             executed_batch.relay_error) = payload[:4]
+            executed_batch.disk_poison_error = (payload[4]
+                                                if len(payload) > 4 else None)
 
-            for request, py_result_diff in zip(requests, py_result_diffs):
-                request.py_result.apply_diff(py_result_diff)
+            if executed_batch.disk_poison_error is None:
+                for request, py_result_diff in zip(requests, py_result_diffs):
+                    request.py_result.apply_diff(py_result_diff)
 
         self.executed_batch_response_queue.put(executed_batch)
 
@@ -6926,18 +7029,25 @@ class PyExecutor:
         if not self.dist.is_second_last_pp_rank:
             py_result_diffs = []
             host = None
-            if executed_batch.relay_error is None:
+            if (executed_batch.relay_error is None
+                    and executed_batch.disk_poison_error is None):
                 host = sample_state.host
                 for request in requests:
                     diff = request.py_result.get_diff()
                     py_result_diffs.append(diff)
                     request.py_result.reset_diff()
+            send_payload = ((host, py_result_diffs,
+                             executed_batch.guided_decoder_failures,
+                             executed_batch.relay_error,
+                             executed_batch.disk_poison_error)
+                            if check_disk_poison else
+                            (host, py_result_diffs,
+                             executed_batch.guided_decoder_failures,
+                             executed_batch.relay_error))
             self.wait_on_pp_send_handles(self.send_handles, microbatch_id)
             with nvtx_range("send_sample_state"):
                 self.send_handles[microbatch_id] = self.dist.isend_object(
-                    (host, py_result_diffs,
-                     executed_batch.guided_decoder_failures,
-                     executed_batch.relay_error),
+                    send_payload,
                     dest=self.dist.next_pp_rank,
                     tag=tag,
                 )
@@ -6982,6 +7092,13 @@ class PyExecutor:
         finished_requests = []
         if executed_batch is not None:
             with torch.cuda.nvtx.range("_handle_executed_batch_pp"):
+                if getattr(self, "_check_kv_cache_disk_poison", False) is True:
+                    disk_poison_error = (executed_batch.disk_poison_error
+                                         or poison_reason())
+                    if disk_poison_error is not None:
+                        raise CorruptedError(
+                            f"KV cache manager is poisoned: {disk_poison_error}"
+                        )
                 scheduled_requests = executed_batch.scheduled_requests
                 resource_batch = scheduled_requests
                 relay_errors = [executed_batch.relay_error]
@@ -7034,7 +7151,8 @@ class PyExecutor:
                     # The relay error supersedes guided failures for this batch.
                     self._take_capturable_guided_failures(executed_batch)
                 else:
-                    self._update_requests(executed_batch.sample_state)
+                    self._update_requests(executed_batch.sample_state,
+                                          sync_disk_poison_peers=False)
                     if self.speculation_gate is not None:
                         self._update_batch_acceptance_rate(
                             executed_batch.scheduled_requests,
@@ -7630,17 +7748,29 @@ class PyExecutor:
             # Vote over TP x CP. The helix CP ranks of one DP rank run each
             # forward together, but their batch sizes can differ: one CP rank
             # can pad a dummy request that its peer failed to allocate. With
-            # cp_size == 1 this is the TP gather.
-            rows = self.dist.tp_cp_allgather_int64(
-                [scheduled_batch.batch_size] + mm_column)
+            # cp_size == 1 this is the TP gather. When CP disk-poison sync is
+            # active and this rank is already poisoned, send -2 so every CP
+            # peer of this DP rank enters _commit_overlap_samples instead of
+            # deferring previous_batch.
+            local_batch_vote = scheduled_batch.batch_size
+            if (getattr(self, "_sync_kv_cache_disk_poison_cp", False)
+                    and poison_reason() is not None):
+                local_batch_vote = -2
+            rows = self.dist.tp_cp_allgather_int64([local_batch_vote] +
+                                                   mm_column)
             if mm_column:
                 self._mm_encoder_work_possible = bool(rows[:, -1].any())
             batch_sizes = rows[:, 0]
-            can_queue = bool(batch_sizes.all())
+            can_queue = bool((batch_sizes > 0).all())
             # Rows are TP-major, CP-minor. The CP peers of this DP rank decide
             # together whether to defer the previous batch.
             cp_rows = batch_sizes.reshape(-1, self.dist.cp_size)
-            can_queue_this_rank = bool(cp_rows[self.dist.tp_rank].any())
+            dp_cp_row = cp_rows[self.dist.tp_rank]
+            if (dp_cp_row == -2).any():
+                can_queue = False
+                can_queue_this_rank = False
+            else:
+                can_queue_this_rank = bool((dp_cp_row > 0).any())
         else:
             can_queue = can_queue_this_rank = scheduled_batch.batch_size > 0
 
@@ -8000,6 +8130,8 @@ class PyExecutor:
         self._poll_encoder_steps()
         new_requests = self._fetch_and_activate_new_requests()
         if self.should_stop_processing:
+            if getattr(self, "_has_stage_disk_poison_sync", False) is True:
+                self._sync_stage_disk_error_before_forward(None)
             self._kv_connector_drain_shutdown()
             return None, None
 
@@ -8028,7 +8160,16 @@ class PyExecutor:
 
         self._pad_attention_dp_dummy_request()
 
-        self._prefetch_for_context_requests()
+        stage_disk_sync = (getattr(self, "_has_stage_disk_poison_sync", False)
+                           is True)
+        if not (stage_disk_sync
+                and getattr(self, "_pending_disk_error", None) is not None):
+            try:
+                self._prefetch_for_context_requests()
+            except (CorruptedError, DiskPageFailedError) as e:
+                if not stage_disk_sync:
+                    raise
+                self._pending_disk_error = e
 
         if self.drafter is not None:
             # Honor permanent disable flag based on rolling acceptance first
@@ -8099,8 +8240,20 @@ class PyExecutor:
                     request.py_draft_tokens = [0] * self.max_total_draft_tokens
                 request.draft_tokens = [0] * self.max_total_draft_tokens
 
-        scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
-        )
+        scheduled_batch = None
+        scheduler_fitting_disagg_gen_init_requests = []
+        if not (stage_disk_sync
+                and getattr(self, "_pending_disk_error", None) is not None):
+            try:
+                scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = (
+                    self._schedule())
+            except (CorruptedError, DiskPageFailedError) as e:
+                if not stage_disk_sync:
+                    raise
+                self._pending_disk_error = e
+        if stage_disk_sync:
+            self._sync_stage_disk_error_before_forward(scheduled_batch)
+        assert scheduled_batch is not None
         if getattr(self, "_check_helix_schedule", False):
             self._check_helix_schedule_consistency(scheduled_batch)
         self._fail_scheduler_requests(scheduled_batch)
@@ -9486,6 +9639,11 @@ class PyExecutor:
                     # format.
                     sample_timing = None
                     guided_decoder_failed_requests = None
+                    batch_outputs = None
+                    deferred_poison_error: Optional[str] = None
+                    stage_disk_sync = (getattr(self,
+                                               "_has_stage_disk_poison_sync",
+                                               False) is True)
                     with self._step_scope(scheduled_batch):
                         if scheduled_batch.encoder_requests:
                             self._submit_encoder_step(
@@ -9495,7 +9653,18 @@ class PyExecutor:
                                 gpu_forward_start,
                                 gpu_forward_end) as fwd_timing:
                             self._prime_dwdp()
-                            batch_outputs = self._forward_step(scheduled_batch)
+                            try:
+                                batch_outputs = self._forward_step(
+                                    scheduled_batch)
+                            except CorruptedError as e:
+                                if not (stage_disk_sync and getattr(
+                                        self,
+                                        "_last_forward_step_completed_gpu_forward",
+                                        False)):
+                                    raise
+                                deferred_poison_error = (poison_reason()
+                                                         or str(e))
+                                batch_outputs = None
                             guided_batch_id = self._capturable_guided_batch_id()
 
                         # None: _forward_step hit an exception and
@@ -9512,8 +9681,16 @@ class PyExecutor:
 
                             with self.perf_manager.record_perf_events(
                                     None, gpu_sample_end) as sample_timing:
-                                sample_state = self._sample_async(
-                                    scheduled_batch, batch_outputs)
+                                try:
+                                    sample_state = self._sample_async(
+                                        scheduled_batch, batch_outputs)
+                                except CorruptedError as e:
+                                    if not stage_disk_sync:
+                                        raise
+                                    deferred_poison_error = (poison_reason()
+                                                             or str(e))
+                                    batch_outputs = None
+                                    sample_state = None
 
                     if batch_outputs is not None:
                         if self.perf_manager.enabled:
@@ -9544,44 +9721,76 @@ class PyExecutor:
                         self._update_request_states(scheduled_batch)
                         self._update_requests(sample_state,
                                               self.resource_manager)
-                        if self.speculation_gate is not None:
-                            self._update_batch_acceptance_rate(
-                                scheduled_batch,
-                                sample_state,
-                                iteration_id=self.iter_counter)
+                        if getattr(self, "_last_peer_forward_failed_ranks", []):
+                            # A stage peer hit a recoverable forward failure on
+                            # this batch and aborted via _handle_errors;
+                            # _update_requests mirrored that abort on this rank,
+                            # so skip publishing/KV-send and pair the ADP gather.
+                            self._enqueue_responses([])
+                        else:
+                            if self.speculation_gate is not None:
+                                self._update_batch_acceptance_rate(
+                                    scheduled_batch,
+                                    sample_state,
+                                    iteration_id=self.iter_counter)
 
-                        if self._is_kv_manager_v2:
-                            # Finalize V2 KV before transfer/response handling can
-                            # terminate the request.
-                            self._update_v2_context_resources(scheduled_batch)
-                            self._update_v2_generation_resources(
-                                scheduled_batch)
-                        self._send_kv_async(scheduled_batch.all_requests())
+                            if stage_disk_sync:
+                                self._responses_enqueued_this_step = False
+                            try:
+                                if self._is_kv_manager_v2:
+                                    # Finalize V2 KV before transfer/response handling can
+                                    # terminate the request.
+                                    self._update_v2_context_resources(
+                                        scheduled_batch)
+                                    self._update_v2_generation_resources(
+                                        scheduled_batch)
+                                self._send_kv_async(
+                                    scheduled_batch.all_requests())
 
-                        self._handle_nonfinite_logits(sample_state)
-                        self._handle_capturable_guided_decoder_errors(
-                            scheduled_batch, guided_batch_id)
-                        # Rides on _handle_responses' gather; see
-                        # _process_previous_batch.
-                        self._merge_pending_transfer_responses()
-                        self._handle_canceled_requests()
-                        finished_requests = self._handle_responses()
-                        # Complete ctx send sessions AFTER responses are created so
-                        # _handle_responses sees the request before it is terminated.
-                        self.disagg.reap_context_sends(0)
-                        # Compute GPU times after _handle_responses creates metric entries
-                        # (safe in non-overlap mode: no next iteration to overwrite events)
-                        self.perf_manager.compute_batch_gpu_times(
-                            scheduled_batch.all_requests())
-                        attn_metadata = self.model_engine.attn_metadata
-                        kv_cache_dtype_byte_size = (
-                            self.model_engine.kv_cache_dtype_byte_size)
-                        self.resource_manager.update_resources(
-                            scheduled_batch,
-                            attn_metadata,
-                            kv_cache_dtype_byte_size,
-                            skip_kv_cache_manager=self._is_kv_manager_v2)
+                                self._handle_nonfinite_logits(sample_state)
+                                self._handle_capturable_guided_decoder_errors(
+                                    scheduled_batch, guided_batch_id)
+                                # Rides on _handle_responses' gather; see
+                                # _process_previous_batch.
+                                self._merge_pending_transfer_responses()
+                                self._handle_canceled_requests()
+                                finished_requests = self._handle_responses()
+                                # Complete ctx send sessions AFTER responses are created so
+                                # _handle_responses sees the request before it is terminated.
+                                self.disagg.reap_context_sends(0)
+                                # Compute GPU times after _handle_responses creates metric entries
+                                # (safe in non-overlap mode: no next iteration to overwrite events)
+                                self.perf_manager.compute_batch_gpu_times(
+                                    scheduled_batch.all_requests())
+                                attn_metadata = self.model_engine.attn_metadata
+                                kv_cache_dtype_byte_size = (
+                                    self.model_engine.kv_cache_dtype_byte_size)
+                                self.resource_manager.update_resources(
+                                    scheduled_batch,
+                                    attn_metadata,
+                                    kv_cache_dtype_byte_size,
+                                    skip_kv_cache_manager=self._is_kv_manager_v2
+                                )
+                            except CorruptedError as e:
+                                if not stage_disk_sync:
+                                    raise
+                                if getattr(self, "_pending_disk_error",
+                                           None) is None:
+                                    self._pending_disk_error = e
+                                if not getattr(self,
+                                               "_responses_enqueued_this_step",
+                                               False):
+                                    self._enqueue_responses([])
                     else:
+                        # Healthy TP/CP peers still enter _update_requests's
+                        # disk-poison collective for this step, so pair the
+                        # vote here before moving on (or raising CorruptedError).
+                        reason = self._check_kv_cache_disk_poison_after_sample(
+                            local_poison_override=deferred_poison_error,
+                            forward_failed=(deferred_poison_error is None))
+                        if reason is not None:
+                            raise CorruptedError(
+                                f"KV cache manager is poisoned: {reason}")
                         # Healthy attention-DP peers still enter the
                         # _handle_responses gather this rank just skipped, and
                         # collectives pair by call order, so enter it with an
@@ -9804,6 +10013,9 @@ class PyExecutor:
         # unit tests build a mock PyExecutor that never sets the attribute).
         if not getattr(self, "control_requests", None):
             return
+
+        if getattr(self, "_has_stage_disk_poison_sync", False) is True:
+            self._sync_stage_disk_error_before_forward(None)
 
         assert len(self.control_requests) == 1, (
             f"Expected exactly one control request to be processed at a time, "
@@ -10198,6 +10410,9 @@ class PyExecutor:
         """
         if not self._agreed_need_adjustment():
             return
+
+        if getattr(self, "_has_stage_disk_poison_sync", False) is True:
+            self._sync_stage_disk_error_before_forward(None)
 
         torch.cuda.current_stream().synchronize()
         self._consume_previous_batch_for_rebalance()
@@ -10722,6 +10937,11 @@ class PyExecutor:
                 scheduled_batch_stats = None
                 gpu_forward_start = gpu_forward_end = gpu_sample_end = None
                 fwd_timing = None
+                aborted_previous_batch = False
+                current_forward_failed = False
+                deferred_poison_error: Optional[str] = None
+                stage_disk_sync = (getattr(self, "_has_stage_disk_poison_sync",
+                                           False) is True)
                 if can_queue:
                     if io_gate is not None and self.previous_batch is not None:
                         io_gate.defer()
@@ -10758,8 +10978,18 @@ class PyExecutor:
                             gpu_forward_start, gpu_forward_end) as fwd_timing:
                         self._stage_mark('pre_forward')
                         with self._step_scope(scheduled_batch) as forward_scope:
-                            batch_outputs = self._forward_step(
-                                scheduled_batch, previous_tensors_device)
+                            try:
+                                batch_outputs = self._forward_step(
+                                    scheduled_batch, previous_tensors_device)
+                            except CorruptedError as e:
+                                if not (stage_disk_sync and getattr(
+                                        self,
+                                        "_last_forward_step_completed_gpu_forward",
+                                        False)):
+                                    raise
+                                deferred_poison_error = (poison_reason()
+                                                         or str(e))
+                                batch_outputs = None
 
                     self._stage_mark('forward')
                     if batch_outputs is None:
@@ -10772,7 +11002,7 @@ class PyExecutor:
                         # the pool, so release them here.
                         can_queue = False
                         can_queue_this_rank = False
-                        should_process_previous_batch = False
+                        current_forward_failed = (deferred_poison_error is None)
                         prev = self.previous_batch
                         if multistep_reservation:
                             MultistepDecode.release(
@@ -10784,6 +11014,13 @@ class PyExecutor:
                                 prev.gpu_forward_start_event,
                                 prev.gpu_forward_end_event)
                         self.previous_batch = None
+                        if stage_disk_sync and prev is not None:
+                            # Pair healthy peers' previous-batch vote in THIS
+                            # same iteration so no abort placeholder persists
+                            # into the next iteration's schedule/forward.
+                            aborted_previous_batch = True
+                        else:
+                            should_process_previous_batch = False
                         self.has_previous_draft_tokens = False
                         target_inputs = None
                         previous_tensors_device = None
@@ -10794,6 +11031,32 @@ class PyExecutor:
                     else:
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
+
+                    if (stage_disk_sync and self.previous_batch is None
+                            and not aborted_previous_batch):
+                        # First batch after idle (no previous_batch to piggyback
+                        # on): run one CPU-only stage vote right here while GPU
+                        # forward runs so a single-rank failure aligns before
+                        # _sample_async and before next iteration's schedule.
+                        reason = self._check_kv_cache_disk_poison_after_sample(
+                            local_poison_override=deferred_poison_error,
+                            forward_failed=current_forward_failed)
+                        if reason is not None:
+                            raise CorruptedError(
+                                f"KV cache manager is poisoned: {reason}")
+                        if (self._last_peer_forward_failed_ranks
+                                and batch_outputs is not None):
+                            self._abort_overlapped_current_batch(
+                                scheduled_batch, multistep_reservation,
+                                gpu_forward_start, gpu_forward_end,
+                                gpu_forward_events_from_perf_pool,
+                                self._last_peer_forward_failed_ranks)
+                            can_queue = False
+                            can_queue_this_rank = False
+                            batch_outputs = None
+                            multistep_reservation = 0
+                            gpu_forward_events_from_perf_pool = False
+                            previous_tensors_device = None
 
                 if defer_kv_close:
                     # Closes left by the previous iteration's terminations.
@@ -10819,29 +11082,67 @@ class PyExecutor:
                 # step's sample; see _init_postlaunch_admit.
                 self._run_postlaunch_admission()
 
+                self._last_peer_forward_failed_ranks = []
+                if aborted_previous_batch:
+                    reason = self._check_kv_cache_disk_poison_after_sample(
+                        local_poison_override=deferred_poison_error,
+                        forward_failed=current_forward_failed)
+                    if reason is not None:
+                        raise CorruptedError(
+                            f"KV cache manager is poisoned: {reason}")
+                    should_process_previous_batch = False
+
                 if self.previous_batch is not None and should_process_previous_batch:
                     self._intake_window_started = time.monotonic()
                     self._intake_window.set()
                     if helper is not None:
                         helper.begin_wait()
                     try:
-                        self._commit_overlap_samples(self.previous_batch)
+                        self._commit_overlap_samples(
+                            self.previous_batch,
+                            handle_peer_forward_failure=False)
                     finally:
                         if helper is not None:
                             helper.end_wait()
                         if not self.is_shutdown:
                             self._intake_window.clear()
-                    # Turning off speculative decoding when Acceptance Rate is low.
-                    # In overlap scheduler path, it will do an extra iter with spec decode on.
-                    if self.speculation_gate is not None:
-                        self._update_batch_acceptance_rate(
-                            self.previous_batch.scheduled_requests,
-                            self.previous_batch.sample_state,
-                            iteration_id=self.iter_counter)
+                    if self._last_peer_forward_failed_ranks:
+                        # A stage peer hit a recoverable forward failure on THIS
+                        # iteration's overlapped batch and already ran
+                        # _handle_errors(requests=None) while dropping both
+                        # previous_batch and the current forward. Mirror that
+                        # exact single-entry abort here so error budget, active
+                        # requests, and previous_batch stay in lockstep.
+                        if self.previous_batch.gpu_forward_events_from_perf_pool:
+                            self.perf_manager.release_forward_timing_events(
+                                self.previous_batch.gpu_forward_start_event,
+                                self.previous_batch.gpu_forward_end_event)
+                        self.previous_batch = None
+                        should_process_previous_batch = False
+                        if batch_outputs is not None:
+                            self._abort_overlapped_current_batch(
+                                scheduled_batch, multistep_reservation,
+                                gpu_forward_start, gpu_forward_end,
+                                gpu_forward_events_from_perf_pool,
+                                self._last_peer_forward_failed_ranks)
+                            can_queue = False
+                            can_queue_this_rank = False
+                            batch_outputs = None
+                            multistep_reservation = 0
+                            gpu_forward_events_from_perf_pool = False
+                            previous_tensors_device = None
+                    else:
+                        # Turning off speculative decoding when Acceptance Rate is low.
+                        # In overlap scheduler path, it will do an extra iter with spec decode on.
+                        if self.speculation_gate is not None:
+                            self._update_batch_acceptance_rate(
+                                self.previous_batch.scheduled_requests,
+                                self.previous_batch.sample_state,
+                                iteration_id=self.iter_counter)
 
-                    self._stage_mark('update_requests')
-                    self._send_kv_async(
-                        self.previous_batch.scheduled_requests.all_requests())
+                        self._stage_mark('update_requests')
+                        self._send_kv_async(self.previous_batch.
+                                            scheduled_requests.all_requests())
 
                 # Receives whose admission work is still running are posted by
                 # the next scheduling pass instead of waited for here.
@@ -10882,84 +11183,128 @@ class PyExecutor:
                 sample_state = None
                 sample_timing = None
                 if batch_outputs is not None:
+                    io_gate_deferred = False
                     if io_gate is not None:
                         io_gate.defer()
-                    guided_decoder_failed_requests = None
-                    # The one-model speculative sampler only moves the forward's
-                    # outputs into its stores, and the next forward reads those
-                    # on the execution stream. Sampling on that stream too keeps
-                    # the chain between two forwards on one stream (None: the
-                    # current stream).
-                    sample_stream = (self.execution_stream if isinstance(
-                        self.sampler, SpecSampler) else None)
-                    with CudaStreamScope(
-                            sample_stream
-                    ), self.perf_manager.record_perf_events(
-                            None, gpu_sample_end) as sample_timing:
-                        # Forward can consume the batch's replay rows. Keep its original label.
-                        sample_scope = (nullcontext() if forward_scope is None
-                                        else torch.profiler.record_function(
-                                            f"{forward_scope.name} sample"))
-                        with sample_scope:
-                            if self.guided_decoder is not None:
-                                # add_batch must be called again to have updated new tokens.
-                                self.guided_decoder.add_batch(scheduled_batch)
-                                guided_decoder_failed_requests = self.guided_decoder.execute(
-                                    batch_outputs['logits'])
+                        io_gate_deferred = True
+                    try:
+                        guided_decoder_failed_requests = None
+                        # The one-model speculative sampler only moves the forward's
+                        # outputs into its stores, and the next forward reads those
+                        # on the execution stream. Sampling on that stream too keeps
+                        # the chain between two forwards on one stream (None: the
+                        # current stream).
+                        sample_stream = (self.execution_stream if isinstance(
+                            self.sampler, SpecSampler) else None)
+                        with CudaStreamScope(
+                                sample_stream
+                        ), self.perf_manager.record_perf_events(
+                                None, gpu_sample_end) as sample_timing:
+                            # Forward can consume the batch's replay rows. Keep its original label.
+                            sample_scope = (nullcontext()
+                                            if forward_scope is None else
+                                            torch.profiler.record_function(
+                                                f"{forward_scope.name} sample"))
+                            with sample_scope:
+                                if self.guided_decoder is not None:
+                                    # add_batch must be called again to have updated new tokens.
+                                    self.guided_decoder.add_batch(
+                                        scheduled_batch)
+                                    guided_decoder_failed_requests = self.guided_decoder.execute(
+                                        batch_outputs['logits'])
 
-                            self._stage_mark('update_prev')
-                            sample_state = self._sample_async(
-                                scheduled_batch, batch_outputs)
-                            if multistep_reservation:
-                                multistep_samples = MultistepDecode.launch(
+                                self._stage_mark('update_prev')
+                                sample_state = self._sample_async(
+                                    scheduled_batch, batch_outputs)
+                                if multistep_reservation:
+                                    multistep_samples = MultistepDecode.launch(
+                                        self,
+                                        scheduled_batch.generation_requests[0],
+                                        batch_outputs, sample_state,
+                                        multistep_reservation)
+
+                        assert sample_state is not None, "Sampling failed"
+                        if io_gate_deferred:
+                            io_gate.resume()
+                            io_gate_deferred = False
+
+                        # Handle guided decoder errors after _sample_async to avoid state conflicts.
+                        # If called before, failed requests would be marked as GENERATION_COMPLETE,
+                        # causing _sample_async to fail when accessing context_chunk_size property.
+                        self._handle_guided_decoder_errors(
+                            scheduled_batch, guided_decoder_failed_requests)
+                        # _update_request_states() can terminate attention-DP
+                        # dummy requests, which frees V2 KV pages and overwrites
+                        # host page-index entries with BAD_PAGE_INDEX. Wait until
+                        # the current input preparation has consumed those buffers.
+                        self._wait_for_model_engine_input_copy()
+                        self._update_request_states(scheduled_batch)
+
+                        # Update context requests' KV cache so that sliding-window
+                        # blocks freed by this chunk are visible to the next
+                        # iteration's scheduler.
+                        # Only applies to KV cache manager V2 + scheduler V2.
+                        if (self._is_kv_manager_v2
+                                and scheduled_batch.context_requests):
+                            self._update_v2_context_resources(scheduled_batch)
+                    except CorruptedError as e:
+                        if io_gate_deferred:
+                            io_gate.resume()
+                        if not stage_disk_sync:
+                            raise
+                        self._pending_disk_error = e
+                        sample_state = None
+                        multistep_samples = []
+                        if multistep_reservation:
+                            try:
+                                MultistepDecode.release(
                                     self,
                                     scheduled_batch.generation_requests[0],
-                                    batch_outputs, sample_state,
                                     multistep_reservation)
-
-                    assert sample_state is not None, "Sampling failed"
-                    if io_gate is not None:
-                        io_gate.resume()
-
-                    # Handle guided decoder errors after _sample_async to avoid state conflicts.
-                    # If called before, failed requests would be marked as GENERATION_COMPLETE,
-                    # causing _sample_async to fail when accessing context_chunk_size property.
-                    self._handle_guided_decoder_errors(
-                        scheduled_batch, guided_decoder_failed_requests)
-                    # _update_request_states() can terminate attention-DP
-                    # dummy requests, which frees V2 KV pages and overwrites
-                    # host page-index entries with BAD_PAGE_INDEX. Wait until
-                    # the current input preparation has consumed those buffers.
-                    self._wait_for_model_engine_input_copy()
-                    self._update_request_states(scheduled_batch)
-
-                    # Update context requests' KV cache so that sliding-window
-                    # blocks freed by this chunk are visible to the next
-                    # iteration's scheduler.
-                    # Only applies to KV cache manager V2 + scheduler V2.
-                    if (self._is_kv_manager_v2
-                            and scheduled_batch.context_requests):
-                        self._update_v2_context_resources(scheduled_batch)
+                            except CorruptedError:
+                                pass
+                            multistep_reservation = 0
+                        if gpu_forward_events_from_perf_pool:
+                            self.perf_manager.release_forward_timing_events(
+                                gpu_forward_start, gpu_forward_end)
+                            gpu_forward_events_from_perf_pool = False
+                        can_queue = False
+                        can_queue_this_rank = False
+                        batch_outputs = None
 
                 if self.previous_batch is not None and should_process_previous_batch:
-                    self._commit_kv_cache_stats(
-                        self.previous_batch.scheduled_requests)
-                    # _process_previous_batch may terminate requests or resize
-                    # generation KV caches, both of which can mutate V2 page
-                    # indices used by the current batch's input preparation.
-                    self._wait_for_model_engine_input_copy()
-                    self._stage_mark('sample')
-                    self._process_previous_batch(
-                        scheduled_batch if can_queue else None)
-                    self._stage_mark('process_prev')
-                    self.perf_manager.compute_batch_gpu_times(
-                        self.previous_batch.scheduled_requests.all_requests())
+                    if stage_disk_sync:
+                        self._responses_enqueued_this_step = False
+                    try:
+                        self._commit_kv_cache_stats(
+                            self.previous_batch.scheduled_requests)
+                        # _process_previous_batch may terminate requests or resize
+                        # generation KV caches, both of which can mutate V2 page
+                        # indices used by the current batch's input preparation.
+                        self._wait_for_model_engine_input_copy()
+                        self._stage_mark('sample')
+                        self._process_previous_batch(
+                            scheduled_batch if can_queue else None)
+                        self._stage_mark('process_prev')
+                        self.perf_manager.compute_batch_gpu_times(
+                            self.previous_batch.scheduled_requests.all_requests(
+                            ))
+                    except CorruptedError as e:
+                        if not stage_disk_sync:
+                            raise
+                        if getattr(self, "_pending_disk_error", None) is None:
+                            self._pending_disk_error = e
+                        if not getattr(self, "_responses_enqueued_this_step",
+                                       False):
+                            self._enqueue_responses([])
                 else:
                     self._enqueue_responses([])
 
+                defer_kv_close = (self._defer_generation_only_release
+                                  and getattr(self, "_pending_disk_error",
+                                              None) is None)
                 if defer_kv_close and not self.active_requests:
-                    # Idle: no next forward to overlap with, so close now and
-                    # let the KV cache events below publish it.
+                    # Closes left by the previous iteration's terminations.
                     self.kv_cache_manager.flush_deferred_closes()
 
                 # KV-cache event flushing performs an attention-DP allgather.
@@ -11053,10 +11398,48 @@ class PyExecutor:
                 self._stage_end(can_queue)
                 self.iter_counter += 1
 
-    def _commit_overlap_samples(self, batch: BatchState) -> None:
+    def _abort_overlapped_current_batch(self,
+                                        scheduled_batch: ScheduledRequests,
+                                        multistep_reservation: int,
+                                        gpu_forward_start, gpu_forward_end,
+                                        gpu_forward_events_from_perf_pool: bool,
+                                        peer_failed_ranks: list[int]) -> None:
+        """Mirror a stage peer's recoverable current-forward abort once."""
+        if multistep_reservation:
+            MultistepDecode.release(self,
+                                    scheduled_batch.generation_requests[0],
+                                    multistep_reservation)
+        if gpu_forward_events_from_perf_pool:
+            self.perf_manager.release_forward_timing_events(
+                gpu_forward_start, gpu_forward_end)
+        self.has_previous_draft_tokens = False
+        error_msg = f"Forward step failed on peer rank(s) {peer_failed_ranks}"
+        logger.error(error_msg)
+        self._handle_errors(error_msg)
+
+    def _commit_overlap_samples(
+            self,
+            batch: BatchState,
+            *,
+            handle_peer_forward_failure: bool = True) -> None:
+        self._deferred_multistep_corrupted_error: Optional[
+            CorruptedError] = None
         if batch.multistep_prefix:
             MultistepDecode.harvest(self, batch)
-        self._update_requests(batch.sample_state)
+        deferred_corrupted = self._deferred_multistep_corrupted_error
+        self._deferred_multistep_corrupted_error = None
+        if deferred_corrupted is not None:
+            reason = self._check_kv_cache_disk_poison_after_sample(
+                deferred_corrupted)
+            if reason is not None:
+                raise CorruptedError(f"KV cache manager is poisoned: {reason}"
+                                     ) from deferred_corrupted
+            raise deferred_corrupted
+        if handle_peer_forward_failure:
+            self._update_requests(batch.sample_state)
+        else:
+            self._update_requests(batch.sample_state,
+                                  handle_peer_forward_failure=False)
 
     def _update_v2_generation_resources(
             self, scheduled_requests: ScheduledRequests) -> None:
@@ -11130,6 +11513,12 @@ class PyExecutor:
         with self.perf_manager.record_perf_events(gpu_forward_start,
                                                   gpu_forward_end):
             self._forward_step(scheduled_batch, microbatch_id=microbatch_id)
+        if getattr(self, "_last_forward_step_failed", False):
+            # Peer PP ranks are inside inter-PP communication for this
+            # microbatch and cannot skip it in lockstep.
+            raise RuntimeError(
+                f"model forward failed on PP rank {self.dist.pp_rank}; "
+                "see the preceding forward error")
         sampler_event = torch.cuda.Event()
         sampler_event.record()
         self._update_request_states(scheduled_batch)
@@ -12726,6 +13115,11 @@ class PyExecutor:
 
         if self.kv_cache_transceiver is not None:
             self._maybe_advance_benchmark_stage(total_num_live_requests)
+
+        if getattr(self, "_pending_disk_error", None) is not None:
+            # Keep fetch non-blocking so this rank reaches the pre-forward
+            # disk-error alignment barrier in lockstep with peers.
+            total_num_live_requests = max(total_num_live_requests, 1)
 
         # 2. Fetch and enqueue to waiting queue
         self._fetch_and_enqueue_requests(waiting_queue,
@@ -15405,6 +15799,8 @@ class PyExecutor:
             *,
             microbatch_id: int | None = None) -> Optional[dict[str, object]]:
         """Run a model batch with routing capture and stream ordering."""
+        self._last_forward_step_failed = False
+        self._last_forward_step_completed_gpu_forward = False
         track_gate_widths = (
             getattr(self, "speculation_gate", None) is not None
             and self.enable_spec_decode
@@ -15519,6 +15915,7 @@ class PyExecutor:
                     outputs = forward(scheduled_requests, self.resource_manager,
                                       new_tensors_device,
                                       cache_indirection_buffer)
+                self._last_forward_step_completed_gpu_forward = True
                 if isinstance(outputs, dict):
                     self.runtime_draft_len = outputs.pop(
                         "runtime_draft_len", self.runtime_draft_len)
@@ -15564,10 +15961,17 @@ class PyExecutor:
                 self._scheduler_progress_since_vote = True
 
             return outputs
-        except SegmentReplayError:
+        except (SegmentReplayError, CorruptedError):
             # The rank-crash watchdog releases peers waiting for this rank's generation.
+            self._last_forward_step_failed = True
             raise
         except Exception as e:
+            self._last_forward_step_failed = True
+            if getattr(self, "_check_kv_cache_disk_poison", False) is True:
+                reason = poison_reason()
+                if reason is not None:
+                    raise CorruptedError(
+                        f"KV cache manager is poisoned: {reason}") from e
             self._maybe_record_hang_diagnostic_phase("forward_error",
                                                      scheduled_requests)
             if route_capture is not None:
@@ -15726,7 +16130,14 @@ class PyExecutor:
                 return sample_state
             self._maybe_record_hang_diagnostic_phase("sampling_skipped",
                                                      scheduled_batch)
+        except CorruptedError:
+            raise
         except Exception as e:
+            if getattr(self, "_check_kv_cache_disk_poison", False) is True:
+                reason = poison_reason()
+                if reason is not None:
+                    raise CorruptedError(
+                        f"KV cache manager is poisoned: {reason}") from e
             self._maybe_record_hang_diagnostic_phase("sampling_error",
                                                      scheduled_batch)
             traceback.print_exc()
@@ -15745,14 +16156,177 @@ class PyExecutor:
             logger.error(f"Encountered an error in sampling: {error_msg}")
             self._handle_errors(error_msg)
 
+    @property
+    def _has_stage_disk_poison_sync(self) -> bool:
+        return (
+            getattr(self, "_check_kv_cache_disk_poison", False) is True and
+            (getattr(self, "_sync_kv_cache_disk_poison_tp", False) is True
+             or getattr(self, "_sync_kv_cache_disk_poison_cp", False) is True))
+
+    def _sync_stage_disk_error_before_forward(
+            self, scheduled_batch: Optional[ScheduledRequests]) -> None:
+        """Align pre-forward or carried disk faults across TP/CP stage peers."""
+        pending = getattr(self, "_pending_disk_error", None)
+        self._pending_disk_error = None
+        local_reason = poison_reason()
+        local_corrupted = local_reason is not None or isinstance(
+            pending, CorruptedError)
+        local_page_failed = (not local_corrupted
+                             and isinstance(pending, DiskPageFailedError))
+        local_flag = (1 if local_corrupted else (2 if local_page_failed else 0))
+        gathered, peer_label = self._gather_stage_disk_poison_flags(local_flag)
+        if gathered is None:
+            if local_reason is not None:
+                if isinstance(pending, BaseException):
+                    raise CorruptedError(
+                        f"KV cache manager is poisoned: {local_reason}"
+                    ) from pending
+                raise CorruptedError(
+                    f"KV cache manager is poisoned: {local_reason}")
+            if pending is not None:
+                raise pending
+            return
+
+        rows = gathered.tolist()
+        poisoned_ranks = [rank for rank, row in enumerate(rows) if row[0] & 1]
+        page_failed_ranks = [
+            rank for rank, row in enumerate(rows) if row[0] & 2
+        ]
+        if not poisoned_ranks and not page_failed_ranks:
+            return
+
+        if (scheduled_batch is not None
+                and getattr(scheduled_batch, "batch_size", 0) > 0
+                and getattr(self, "_is_kv_manager_v2", False)
+                and not local_corrupted):
+            try:
+                self._revert_unexecuted_alloc(scheduled_batch)
+            except CorruptedError:
+                pass
+
+        if poisoned_ranks:
+            if local_reason is not None:
+                reason = local_reason
+            elif isinstance(pending, CorruptedError):
+                raise pending
+            else:
+                reason = (f"disk KV cache poisoned on {peer_label} "
+                          f"peer rank(s) {poisoned_ranks}")
+            if isinstance(pending, BaseException):
+                raise CorruptedError(
+                    f"KV cache manager is poisoned: {reason}") from pending
+            raise CorruptedError(f"KV cache manager is poisoned: {reason}")
+
+        if isinstance(pending, DiskPageFailedError):
+            raise pending
+        raise DiskPageFailedError(
+            f"Disk page read preflight failed on {peer_label} "
+            f"peer rank(s) {page_failed_ranks}")
+
+    def _gather_stage_disk_poison_flags(
+            self, local_flag: int) -> tuple[Optional[np.ndarray], str]:
+        sync_tp = getattr(self, "_sync_kv_cache_disk_poison_tp", False) is True
+        sync_cp = getattr(self, "_sync_kv_cache_disk_poison_cp", False) is True
+        if sync_tp and sync_cp:
+            return (self.dist.tp_cp_allgather_int64([local_flag],
+                                                    prefer_cpu=True), "TP/CP")
+        if sync_tp:
+            return (self.dist.tp_allgather_int64([local_flag],
+                                                 prefer_cpu=True), "TP")
+        if sync_cp:
+            return (self.dist.cp_allgather_int64([local_flag],
+                                                 prefer_cpu=True), "CP")
+        return None, ""
+
+    def _check_kv_cache_disk_poison_after_sample(
+            self,
+            sampler_error: Optional[Exception] = None,
+            *,
+            local_poison_override: Optional[str] = None,
+            forward_failed: bool = False,
+            sync_stage_peers: bool = True) -> Optional[str]:
+        self._last_peer_forward_failed_ranks: list[int] = []
+        if getattr(self, "_check_kv_cache_disk_poison", False) is not True:
+            return None
+        local_reason = poison_reason() or local_poison_override
+        local_corrupted = local_reason is not None or isinstance(
+            sampler_error, CorruptedError)
+        if sync_stage_peers:
+            local_flag = ((1 if local_corrupted else 0)
+                          | (2 if forward_failed else 0))
+            gathered, peer_label = self._gather_stage_disk_poison_flags(
+                local_flag)
+            if gathered is not None:
+                rows = gathered.tolist()
+                poisoned_ranks = [
+                    rank for rank, row in enumerate(rows) if row[0] & 1
+                ]
+                self._last_peer_forward_failed_ranks = [
+                    rank for rank, row in enumerate(rows) if row[0] & 2
+                ]
+                if poisoned_ranks:
+                    if local_reason is not None:
+                        return local_reason
+                    if isinstance(sampler_error, CorruptedError):
+                        return None
+                    return (
+                        f"disk KV cache poisoned on {peer_label} peer rank(s) {poisoned_ranks}"
+                    )
+        return local_reason
+
     @nvtx_range("_update_requests")
     @record_workflow_scope("trtllm::update_requests")
     def _update_requests(self,
                          sample_state: SampleState,
-                         resource_manager: Optional[ResourceManager] = None):
+                         resource_manager: Optional[ResourceManager] = None,
+                         *,
+                         sync_disk_poison_peers: bool = True,
+                         defer_disk_poison_check: bool = False,
+                         handle_peer_forward_failure: bool = True):
         """Apply sampled results and route sampling errors to the executor."""
+        sampler_error: Optional[Exception] = None
         try:
             self.sampler.update_requests(sample_state, resource_manager)
+        except Exception as e:
+            sampler_error = e
+
+        if defer_disk_poison_check:
+            if isinstance(sampler_error, CorruptedError):
+                self._deferred_multistep_corrupted_error = sampler_error
+                return
+        else:
+            reason = self._check_kv_cache_disk_poison_after_sample(
+                sampler_error, sync_stage_peers=sync_disk_poison_peers)
+            if reason is not None:
+                if sampler_error is not None:
+                    raise CorruptedError(
+                        f"KV cache manager is poisoned: {reason}"
+                    ) from sampler_error
+                raise CorruptedError(f"KV cache manager is poisoned: {reason}")
+
+        if isinstance(sampler_error, CorruptedError):
+            raise sampler_error
+        if sampler_error is not None:
+            traceback.print_exception(type(sampler_error), sampler_error,
+                                      sampler_error.__traceback__)
+            error_msg = str(sampler_error)
+            logger.error(f"Encountered an error in sampling: {error_msg}")
+            self._handle_errors(error_msg)
+            return
+
+        if not defer_disk_poison_check:
+            peer_failed_ranks = getattr(self, "_last_peer_forward_failed_ranks",
+                                        [])
+            if peer_failed_ranks:
+                if not handle_peer_forward_failure:
+                    return
+                error_msg = (
+                    f"Forward step failed on peer rank(s) {peer_failed_ranks}")
+                logger.error(error_msg)
+                self._handle_errors(error_msg)
+                return
+
+        try:
             failing = self._nonfinite_failing_ids(sample_state)
             for request in sample_state.requests if failing else ():
                 if request.py_request_id in failing:
@@ -16970,14 +17544,22 @@ class PyExecutor:
     @nvtx_range("_enqueue_responses")
     def _enqueue_responses(self, responses: Iterable[Tuple[int, LlmResponse]]):
         merged, self._merged_transfer_flush = self._merged_transfer_flush, None
+        stage_disk_sync = (getattr(self, "_has_stage_disk_poison_sync", False)
+                           is True)
         if merged is None:
             self._gather_and_publish_responses(responses)
+            if stage_disk_sync:
+                self._responses_enqueued_this_step = True
             return
         # A merged transfer flush: its responses go first in the gather and its
         # requests terminate after the gather has published them.
         self._gather_and_publish_responses(merged[0] + list(responses))
-        for request in merged[1]:
-            self._terminate_request(request)
+        if stage_disk_sync:
+            self._responses_enqueued_this_step = True
+            self._terminate_requests_deferring_disk_poison(merged[1])
+        else:
+            for request in merged[1]:
+                self._terminate_request(request)
 
     def _gather_and_publish_responses(self,
                                       responses: Iterable[Tuple[int,
