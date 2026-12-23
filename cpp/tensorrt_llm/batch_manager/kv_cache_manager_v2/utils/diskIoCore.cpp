@@ -1,0 +1,3915 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ * http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "kv_cache_manager_v2/utils/diskIoCore.h"
+#include "tensorrt_llm/common/logger.h"
+
+#include <algorithm>
+#include <cassert>
+#include <cerrno>
+#include <charconv>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <new>
+#include <unistd.h>
+#include <utility>
+
+namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
+{
+
+namespace
+{
+
+constexpr auto kRequiredWriteMaxWait = std::chrono::milliseconds(10);
+constexpr auto kBackgroundWriteMaxWait = std::chrono::milliseconds(100);
+
+std::atomic<uint64_t> sInjectedWriteFailures{0};
+std::atomic<bool> sFailStagingAllocation{false};
+
+template <typename Func>
+bool loopedReadWrite(Func&& func, ssize_t size) noexcept
+{
+    ssize_t count = 0;
+    while (count < size)
+    {
+        ssize_t const bytes = func(count);
+        if (bytes <= 0)
+        {
+            if (bytes < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            int const err = bytes < 0 ? errno : EIO;
+            TLLM_LOG_ERROR("Disk read/write failed: %s\n", std::strerror(err));
+            errno = err;
+            return false;
+        }
+        count += bytes;
+    }
+    assert(count == size);
+    return true;
+}
+
+} // namespace
+
+size_t parseDiskIoMaxWriteThreads(char const* env, bool* valid) noexcept
+{
+    if (env == nullptr || env[0] == '\0')
+    {
+        if (valid != nullptr)
+        {
+            *valid = true;
+        }
+        return 0;
+    }
+    size_t const len = std::strlen(env);
+    for (size_t i = 0; i < len; ++i)
+    {
+        if (env[i] < '0' || env[i] > '9')
+        {
+            if (valid != nullptr)
+            {
+                *valid = false;
+            }
+            return 0;
+        }
+    }
+    size_t parsed = 0;
+    auto const [ptr, ec] = std::from_chars(env, env + len, parsed);
+    if (ec != std::errc{} || ptr != env + len)
+    {
+        if (valid != nullptr)
+        {
+            *valid = false;
+        }
+        return 0;
+    }
+    if (valid != nullptr)
+    {
+        *valid = true;
+    }
+    return parsed;
+}
+
+size_t parseDiskIoMaxWriteThreadsEnv() noexcept
+{
+    char const* const env = std::getenv(kDiskIoMaxWriteThreadsEnvVar);
+    bool valid = true;
+    size_t const parsed = parseDiskIoMaxWriteThreads(env, &valid);
+    if (!valid)
+    {
+        TLLM_LOG_WARNING("[kvCacheManagerV2Utils] ignoring invalid %s='%s'; disk writers remain uncapped",
+            kDiskIoMaxWriteThreadsEnvVar, env);
+        return 0;
+    }
+    return parsed;
+}
+
+bool diskWriteAll(int fd, ssize_t pos, void const* data, ssize_t size) noexcept
+{
+    return loopedReadWrite([=](ssize_t finished)
+        { return ::pwrite(fd, static_cast<std::byte const*>(data) + finished, size - finished, pos + finished); },
+        size);
+}
+
+bool diskReadAll(int fd, ssize_t pos, void* data, ssize_t size) noexcept
+{
+    return loopedReadWrite([=](ssize_t finished)
+        { return ::pread(fd, static_cast<std::byte*>(data) + finished, size - finished, pos + finished); },
+        size);
+}
+
+void setInjectedDiskWriteFailures(uint64_t count) noexcept
+{
+    sInjectedWriteFailures.store(count, std::memory_order_relaxed);
+}
+
+bool takeInjectedDiskWriteFailure() noexcept
+{
+    uint64_t remaining = sInjectedWriteFailures.load(std::memory_order_relaxed);
+    while (remaining > 0)
+    {
+        if (sInjectedWriteFailures.compare_exchange_weak(remaining, remaining - 1, std::memory_order_relaxed))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t injectedDiskWriteFailuresRemaining() noexcept
+{
+    return sInjectedWriteFailures.load(std::memory_order_acquire);
+}
+
+void setFailDiskStagingAllocation(bool fail) noexcept
+{
+    sFailStagingAllocation.store(fail, std::memory_order_relaxed);
+}
+
+bool failDiskStagingAllocation() noexcept
+{
+    return sFailStagingAllocation.load(std::memory_order_relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// StagedDiskPage
+// ---------------------------------------------------------------------------
+
+StagedDiskPage::StagedDiskPage(DiskWriteBehindCore& owner, std::shared_ptr<DiskWriteBehindInstance> instance,
+    std::unique_ptr<std::byte[]> buffer, size_t size) noexcept
+    : mOwner(owner)
+    , mInstance(std::move(instance))
+    , mBuffer(std::move(buffer))
+    , mSize(size)
+{
+}
+
+StagedDiskPage::~StagedDiskPage()
+{
+    mOwner.returnBufferAndUnreserve(std::move(mBuffer), mSize, mInstance);
+}
+
+// ---------------------------------------------------------------------------
+// DiskWriteBehindCore
+// ---------------------------------------------------------------------------
+
+void DiskWriteBehindCore::setStateChangeCallback(StateChangeCallback cb) noexcept
+{
+    std::lock_guard<std::mutex> lock(mHookMutex);
+    mOnStateChanged = std::move(cb);
+}
+
+void DiskWriteBehindCore::setUrgentReaderCallback(UrgentReaderCallback cb) noexcept
+{
+    std::lock_guard<std::mutex> lock(mHookMutex);
+    mOnUrgentReader = std::move(cb);
+}
+
+void DiskWriteBehindCore::setPhysicalWriteHookForTesting(PhysicalWriteHook hook) noexcept
+{
+    std::lock_guard<std::mutex> lock(mHookMutex);
+    mPhysicalWriteHook = std::move(hook);
+    mHasWriteHook.store(static_cast<bool>(mPhysicalWriteHook), std::memory_order_release);
+}
+
+void DiskWriteBehindCore::invokePhysicalWriteHook(int fd, ssize_t pos, uint64_t seq, bool isFlush) const noexcept
+{
+    if (!mHasWriteHook.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    PhysicalWriteHook hook;
+    {
+        std::lock_guard<std::mutex> lock(mHookMutex);
+        hook = mPhysicalWriteHook;
+    }
+    if (hook)
+    {
+        try
+        {
+            hook(fd, pos, seq, isFlush);
+        }
+        catch (...)
+        {
+        }
+    }
+}
+
+void DiskWriteBehindCore::notifyStateChange() const noexcept
+{
+    StateChangeCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(mHookMutex);
+        cb = mOnStateChanged;
+    }
+    if (cb)
+    {
+        cb();
+    }
+}
+
+void DiskWriteBehindCore::notifyUrgentReader(int fd, ssize_t pos) const noexcept
+{
+    UrgentReaderCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(mHookMutex);
+        cb = mOnUrgentReader;
+    }
+    if (cb)
+    {
+        cb(fd, pos);
+    }
+}
+
+struct DiskWriteBehindCore::DeferredBufferRelease
+{
+    DiskWriteBehindCore& core;
+    std::vector<std::unique_ptr<std::byte[]>> buffers;
+    size_t bytes = 0;
+
+    explicit DeferredBufferRelease(DiskWriteBehindCore& c) noexcept
+        : core(c)
+    {
+    }
+
+    // Must be called with core.mBufferMutex held. Accounts bytes in core.mReleasingBytes
+    // until delete[] actually finishes outside the lock so live heap stays <= mBufferCapacity.
+    void deferLocked(std::unique_ptr<std::byte[]>& buf, size_t bufSize) noexcept
+    {
+        if (buf == nullptr || bufSize == 0)
+        {
+            buf.reset();
+            return;
+        }
+        try
+        {
+            buffers.push_back(std::move(buf));
+            bytes += bufSize;
+            core.mReleasingBytes += bufSize;
+        }
+        catch (...)
+        {
+            // Extreme OOM: release synchronously inside lock so bytes are immediately freed.
+            buf.reset();
+            core.mBufferCv.notify_all();
+        }
+    }
+
+    // Must be called with core.mBufferMutex unlocked.
+    void flushUnlocked() noexcept
+    {
+        if (buffers.empty() && bytes == 0)
+        {
+            return;
+        }
+        buffers.clear();
+        size_t const released = bytes;
+        bytes = 0;
+        if (released > 0)
+        {
+            std::lock_guard<std::mutex> lock(core.mBufferMutex);
+            assert(core.mReleasingBytes >= released);
+            core.mReleasingBytes -= std::min(core.mReleasingBytes, released);
+            core.mBufferCv.notify_all();
+        }
+    }
+
+    ~DeferredBufferRelease() noexcept
+    {
+        flushUnlocked();
+    }
+};
+
+void DiskWriteBehindCore::syncBufferCapacity(size_t newCapacity, bool keepIdle) noexcept
+{
+    DeferredBufferRelease deferred(*this);
+    {
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        mBufferCapacity = newCapacity;
+        mKeepIdleBuffers = keepIdle;
+        auto trimOne = [this, &deferred]() -> bool
+        {
+            if (mFreeBuffers.empty())
+            {
+                return false;
+            }
+            auto it = std::prev(mFreeBuffers.end());
+            size_t const bufSize = it->first;
+            auto& bucket = it->second;
+            assert(!bucket.empty());
+            auto buf = std::move(bucket.back());
+            bucket.pop_back();
+            mFreeBytes -= bufSize;
+            if (bucket.empty())
+            {
+                mFreeBuffers.erase(it);
+            }
+            deferred.deferLocked(buf, bufSize);
+            return true;
+        };
+        if (!mKeepIdleBuffers)
+        {
+            while (trimOne())
+            {
+            }
+        }
+        else
+        {
+            while (mLiveAllocatedBytes + mAllocatingBytes + mFreeBytes > mBufferCapacity && trimOne())
+            {
+            }
+        }
+    }
+}
+
+std::shared_ptr<DiskWriteBehindInstance> DiskWriteBehindCore::registerInstance(size_t requestedBytes)
+{
+    auto instance = std::make_shared<DiskWriteBehindInstance>();
+    size_t capSnapshot = 0;
+    bool keepIdle = false;
+    bool warnConflict = false;
+    {
+        std::lock_guard<std::mutex> lock(mQuotaMutex);
+        instance->id = mNextInstanceId++;
+        instance->requestedBytes = requestedBytes;
+        instance->active = true;
+        if (requestedBytes > 0)
+        {
+            instance->isPositive = true;
+            if (mProcessConfiguredCap == 0)
+            {
+                mProcessConfiguredCap = requestedBytes;
+                if (!mTestOverrideActive)
+                {
+                    mCapacity = requestedBytes;
+                    mCapacityAtomic.store(mCapacity, std::memory_order_release);
+                }
+            }
+            else if (requestedBytes != mProcessConfiguredCap)
+            {
+                warnConflict = true;
+            }
+            size_t const activeCap = mTestOverrideActive ? mCapacity : mProcessConfiguredCap;
+            instance->effectiveLimit = std::min(requestedBytes, activeCap);
+            ++mActivePositiveInstances;
+        }
+        else
+        {
+            instance->isPositive = false;
+            instance->effectiveLimit = 0;
+        }
+        capSnapshot = mCapacity;
+        keepIdle = (mActivePositiveInstances > 0) || (mTestOverrideActive && mCapacity > 0);
+    }
+    if (warnConflict)
+    {
+        TLLM_LOG_WARNING(
+            "[kvCacheManagerV2Utils] disk write-behind already uses process cap %zu B; requested %zu B uses effective "
+            "limit %zu B for this instance",
+            capSnapshot, requestedBytes, instance->effectiveLimit);
+    }
+    syncBufferCapacity(capSnapshot, keepIdle);
+    return instance;
+}
+
+void DiskWriteBehindCore::unregisterInstance(std::shared_ptr<DiskWriteBehindInstance> instance) noexcept
+{
+    if (instance == nullptr)
+    {
+        return;
+    }
+    size_t capSnapshot = 0;
+    bool keepIdle = false;
+    bool shouldTrim = false;
+    {
+        std::lock_guard<std::mutex> lock(mQuotaMutex);
+        if (!instance->active)
+        {
+            return;
+        }
+        instance->active = false;
+        if (instance->isPositive && mActivePositiveInstances > 0)
+        {
+            --mActivePositiveInstances;
+            if (mActivePositiveInstances == 0)
+            {
+                shouldTrim = true;
+            }
+        }
+        capSnapshot = mCapacity;
+        keepIdle = (mActivePositiveInstances > 0) || (mTestOverrideActive && mCapacity > 0);
+    }
+    if (shouldTrim)
+    {
+        syncBufferCapacity(capSnapshot, keepIdle);
+    }
+}
+
+uint64_t DiskWriteBehindCore::registerFile(int fd, std::shared_ptr<DiskWriteBehindInstance> const& instance)
+{
+    std::lock_guard<std::mutex> lock(mQuotaMutex);
+    uint64_t const gen = mNextFileGeneration++;
+    mFdRegistry[fd] = FileInfo{gen, instance};
+    return gen;
+}
+
+void DiskWriteBehindCore::unregisterFile(int fd, uint64_t fileGeneration) noexcept
+{
+    std::lock_guard<std::mutex> lock(mQuotaMutex);
+    auto it = mFdRegistry.find(fd);
+    if (it != mFdRegistry.end() && it->second.generation == fileGeneration)
+    {
+        mFdRegistry.erase(it);
+    }
+}
+
+void DiskWriteBehindCore::resolveFile(
+    int fd, uint64_t& fileGenerationOut, std::shared_ptr<DiskWriteBehindInstance>& instanceOut) const noexcept
+{
+    std::lock_guard<std::mutex> lock(mQuotaMutex);
+    auto it = mFdRegistry.find(fd);
+    if (it != mFdRegistry.end())
+    {
+        fileGenerationOut = it->second.generation;
+        instanceOut = it->second.instance;
+    }
+    else
+    {
+        fileGenerationOut = 0;
+        instanceOut.reset();
+    }
+}
+
+void DiskWriteBehindCore::setCapacityForTesting(size_t bytes) noexcept
+{
+    bool keepIdle = false;
+    {
+        std::lock_guard<std::mutex> lock(mQuotaMutex);
+        mTestOverrideActive = (bytes > 0);
+        mCapacity = bytes;
+        mCapacityAtomic.store(mCapacity, std::memory_order_release);
+        if (bytes == 0)
+        {
+            mProcessConfiguredCap = 0;
+        }
+        keepIdle = (mActivePositiveInstances > 0) || (bytes > 0);
+    }
+    syncBufferCapacity(bytes, keepIdle);
+}
+
+bool DiskWriteBehindCore::tryReserveStaging(
+    std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept
+{
+    if (bytes == 0)
+    {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mQuotaMutex);
+    if (instance != nullptr)
+    {
+        size_t const effectiveLimit = std::min(instance->effectiveLimit, mCapacity);
+        if (effectiveLimit == 0)
+        {
+            return false;
+        }
+        if (bytes > effectiveLimit || instance->logicalReserved > effectiveLimit - bytes)
+        {
+            return false;
+        }
+        if (bytes > mCapacity || mLogicalReservedTotal > mCapacity - bytes)
+        {
+            return false;
+        }
+        instance->logicalReserved += bytes;
+        mLogicalReservedTotal += bytes;
+        return true;
+    }
+    if (mCapacity == 0 || bytes > mCapacity || mLogicalReservedTotal > mCapacity - bytes)
+    {
+        return false;
+    }
+    mLogicalReservedTotal += bytes;
+    return true;
+}
+
+void DiskWriteBehindCore::unreserveStaging(
+    std::shared_ptr<DiskWriteBehindInstance> const& instance, size_t bytes) noexcept
+{
+    if (bytes == 0)
+    {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mQuotaMutex);
+    assert(mLogicalReservedTotal >= bytes);
+    mLogicalReservedTotal -= std::min(mLogicalReservedTotal, bytes);
+    if (instance != nullptr)
+    {
+        assert(instance->logicalReserved >= bytes);
+        instance->logicalReserved -= std::min(instance->logicalReserved, bytes);
+    }
+}
+
+std::unique_ptr<std::byte[]> DiskWriteBehindCore::takeBuffer(size_t bytes)
+{
+    if (bytes == 0 || failDiskStagingAllocation())
+    {
+        throw std::bad_alloc();
+    }
+    DeferredBufferRelease deferred(*this);
+    {
+        std::unique_lock<std::mutex> lock(mBufferMutex);
+        for (;;)
+        {
+            auto it = mFreeBuffers.find(bytes);
+            if (it != mFreeBuffers.end() && !it->second.empty())
+            {
+                auto buf = std::move(it->second.back());
+                it->second.pop_back();
+                if (it->second.empty())
+                {
+                    mFreeBuffers.erase(it);
+                }
+                mFreeBytes -= bytes;
+                mLiveAllocatedBytes += bytes;
+                ++mBufferReuses;
+                mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, physicalBytesLocked());
+                return buf;
+            }
+            if (bytes > mBufferCapacity || mLiveAllocatedBytes + mAllocatingBytes > mBufferCapacity - bytes)
+            {
+                throw std::bad_alloc();
+            }
+            if (physicalBytesLocked() <= mBufferCapacity - bytes)
+            {
+                mAllocatingBytes += bytes;
+                mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, physicalBytesLocked());
+                break;
+            }
+            if (!mFreeBuffers.empty())
+            {
+                while (physicalBytesLocked() - deferred.bytes > mBufferCapacity - bytes && !mFreeBuffers.empty())
+                {
+                    auto evictIt = std::prev(mFreeBuffers.end());
+                    size_t const evictSize = evictIt->first;
+                    auto& bucket = evictIt->second;
+                    assert(!bucket.empty());
+                    auto buf = std::move(bucket.back());
+                    bucket.pop_back();
+                    mFreeBytes -= evictSize;
+                    if (bucket.empty())
+                    {
+                        mFreeBuffers.erase(evictIt);
+                    }
+                    deferred.deferLocked(buf, evictSize);
+                }
+                if (deferred.bytes > 0)
+                {
+                    lock.unlock();
+                    deferred.flushUnlocked();
+                    lock.lock();
+                }
+                continue;
+            }
+            if (mReleasingBytes > 0)
+            {
+                mBufferCv.wait(lock);
+                continue;
+            }
+            throw std::bad_alloc();
+        }
+    }
+
+    std::unique_ptr<std::byte[]> fresh;
+    try
+    {
+        fresh = std::make_unique<std::byte[]>(bytes);
+    }
+    catch (...)
+    {
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        mAllocatingBytes -= bytes;
+        mBufferCv.notify_all();
+        throw;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        mAllocatingBytes -= bytes;
+        mLiveAllocatedBytes += bytes;
+        ++mBufferAllocations;
+        mPeakPhysicalBytes = std::max(mPeakPhysicalBytes, physicalBytesLocked());
+    }
+    return fresh;
+}
+
+void DiskWriteBehindCore::returnPhysicalBuffer(std::unique_ptr<std::byte[]> buffer, size_t bytes) noexcept
+{
+    std::unique_ptr<std::byte[]> toDestroy;
+    size_t destroyBytes = 0;
+    {
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        assert(mLiveAllocatedBytes >= bytes);
+        mLiveAllocatedBytes -= std::min(mLiveAllocatedBytes, bytes);
+        bool const fitsPhysical
+            = mKeepIdleBuffers && bytes <= mBufferCapacity && (physicalBytesLocked() <= mBufferCapacity - bytes);
+        if (buffer != nullptr && bytes > 0 && fitsPhysical)
+        {
+            try
+            {
+                auto [it, inserted] = mFreeBuffers.try_emplace(bytes);
+                try
+                {
+                    it->second.push_back(std::move(buffer));
+                    mFreeBytes += bytes;
+                    if (mReleasingBytes > 0)
+                    {
+                        mBufferCv.notify_all();
+                    }
+                }
+                catch (...)
+                {
+                    if (inserted && it->second.empty())
+                    {
+                        mFreeBuffers.erase(it);
+                    }
+                    throw;
+                }
+            }
+            catch (...)
+            {
+                toDestroy = std::move(buffer);
+                destroyBytes = bytes;
+                mReleasingBytes += destroyBytes;
+            }
+        }
+        else if (buffer != nullptr)
+        {
+            toDestroy = std::move(buffer);
+            destroyBytes = bytes;
+            mReleasingBytes += destroyBytes;
+        }
+    }
+    if (toDestroy != nullptr)
+    {
+        toDestroy.reset();
+        if (destroyBytes > 0)
+        {
+            std::lock_guard<std::mutex> lock(mBufferMutex);
+            assert(mReleasingBytes >= destroyBytes);
+            mReleasingBytes -= std::min(mReleasingBytes, destroyBytes);
+            mBufferCv.notify_all();
+        }
+    }
+}
+
+void DiskWriteBehindCore::returnBufferAndUnreserve(std::unique_ptr<std::byte[]> buffer, size_t bytes,
+    std::shared_ptr<DiskWriteBehindInstance> const& instance) noexcept
+{
+    returnPhysicalBuffer(std::move(buffer), bytes);
+    // Release logical reservation AFTER returning the physical buffer to mFreeBuffers so the next waiter that claims
+    // this logical quota immediately hits the free list with zero heap allocation churn.
+    unreserveStaging(instance, bytes);
+}
+
+void DiskWriteBehindCore::trimIdleBuffers() noexcept
+{
+    DeferredBufferRelease deferred(*this);
+    {
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        for (auto& [size, bucket] : mFreeBuffers)
+        {
+            for (auto& buf : bucket)
+            {
+                deferred.deferLocked(buf, size);
+            }
+        }
+        mFreeBuffers.clear();
+        mFreeBytes = 0;
+    }
+}
+
+namespace
+{
+
+void setSlotStateCounters(DiskPageSlotState& slot, DiskPageState newState, std::atomic<size_t>& stagedCounter,
+    std::atomic<size_t>& failedCounter) noexcept
+{
+    if (slot.state == newState)
+    {
+        return;
+    }
+    if (slot.state == DiskPageState::kStaged)
+    {
+        stagedCounter.fetch_sub(1, std::memory_order_relaxed);
+    }
+    else if (slot.state == DiskPageState::kFailed)
+    {
+        failedCounter.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    slot.state = newState;
+    if (newState == DiskPageState::kStaged)
+    {
+        stagedCounter.fetch_add(1, std::memory_order_relaxed);
+    }
+    else if (newState == DiskPageState::kFailed)
+    {
+        failedCounter.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
+void logRejectedDiskRead(
+    char const* op, int fd, uint64_t fileGen, ssize_t pos, char const* reason, uint64_t rejectedCount) noexcept
+{
+    try
+    {
+        TLLM_LOG_ERROR(
+            "[kvCacheManagerV2Utils] %s rejecting disk read fd=%d fileGen=%llu pos=%lld reason=%s "
+            "rejectedFailedReads=%llu\n",
+            op, fd, static_cast<unsigned long long>(fileGen), static_cast<long long>(pos), reason,
+            static_cast<unsigned long long>(rejectedCount));
+    }
+    catch (...)
+    {
+    }
+}
+
+} // namespace
+
+bool DiskWriteBehindCore::isEmergencyFailedLocked(DiskPageKey const& key) const noexcept
+{
+    if (mEmergencyFailedOverflow)
+    {
+        return true;
+    }
+    for (size_t i = 0; i < mEmergencyFailedCount; ++i)
+    {
+        if (mEmergencyFailed[i].key == key)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DiskWriteBehindCore::recordEmergencyFailureLocked(
+    DiskPageKey const& key, uint64_t submitOrder, uint64_t failOrder, bool pinActive) noexcept
+{
+    for (size_t i = 0; i < mEmergencyFailedCount; ++i)
+    {
+        if (mEmergencyFailed[i].key == key)
+        {
+            if (submitOrder > mEmergencyFailed[i].failedSubmitOrder)
+            {
+                mEmergencyFailed[i].failedSubmitOrder = submitOrder;
+            }
+            if (failOrder > mEmergencyFailed[i].failedOrder)
+            {
+                mEmergencyFailed[i].failedOrder = failOrder;
+            }
+            if (pinActive)
+            {
+                ++mEmergencyFailed[i].activeFailedUntrackedWriters;
+            }
+            return;
+        }
+    }
+    if (mEmergencyFailedCount < kEmergencyFailedCap)
+    {
+        mEmergencyFailed[mEmergencyFailedCount++]
+            = EmergencyFailedEntry{key, submitOrder, failOrder, pinActive ? size_t{1} : size_t{0}};
+    }
+    else
+    {
+        mEmergencyFailedOverflow = true;
+    }
+    mHasEmergencyFailure.store(true, std::memory_order_release);
+}
+
+void DiskWriteBehindCore::clearEmergencyFailureKeyLocked(DiskPageKey const& key) noexcept
+{
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < mEmergencyFailedCount; ++i)
+    {
+        if (!(mEmergencyFailed[i].key == key))
+        {
+            mEmergencyFailed[writeIdx++] = mEmergencyFailed[i];
+        }
+    }
+    mEmergencyFailedCount = writeIdx;
+    if (mEmergencyFailedCount == 0 && !mEmergencyFailedOverflow)
+    {
+        mHasEmergencyFailure.store(false, std::memory_order_release);
+    }
+}
+
+void DiskWriteBehindCore::clearEmergencyFailuresForFileLocked(int fd, uint64_t fileGeneration, ssize_t minPos) noexcept
+{
+    size_t writeIdx = 0;
+    for (size_t i = 0; i < mEmergencyFailedCount; ++i)
+    {
+        auto const& entry = mEmergencyFailed[i];
+        auto const& k = entry.key;
+        bool const match
+            = (k.fd == fd && (fileGeneration == 0 || k.fileGeneration == fileGeneration) && k.pos >= minPos);
+        if (!match)
+        {
+            mEmergencyFailed[writeIdx++] = entry;
+        }
+    }
+    mEmergencyFailedCount = writeIdx;
+    if (mEmergencyFailedCount == 0 && !mEmergencyFailedOverflow)
+    {
+        mHasEmergencyFailure.store(false, std::memory_order_release);
+    }
+}
+
+void DiskWriteBehindCore::maybeGcSlotLocked(
+    std::map<DiskPageKey, std::shared_ptr<DiskPageSlotState>>::iterator it) noexcept
+{
+    auto const& slot = it->second;
+    if (slot->state == DiskPageState::kOnDisk && slot->stagedPage == nullptr && slot->enqueuedWrites == 0
+        && slot->activePhysicalThreads == 0 && slot->activeReaders == 0 && slot->activeFailedUntrackedWriters == 0
+        && !slot->retiring)
+    {
+        if (slot->ownerInstance != nullptr)
+        {
+            slot->ownerInstance->trackedSlots.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        slot->erased.store(true, std::memory_order_release);
+        mPages.erase(it);
+        mTrackedPages.store(mPages.size(), std::memory_order_release);
+    }
+}
+
+bool DiskWriteBehindCore::hasTrackedState() const noexcept
+{
+    return mTrackedPages.load(std::memory_order_acquire) > 0 || mHasEmergencyFailure.load(std::memory_order_acquire);
+}
+
+std::shared_ptr<DiskPageSlotState> DiskWriteBehindCore::prepareWriteSlot(
+    int fd, ssize_t pos, bool requireSlot, uint64_t& fileGenOut, std::shared_ptr<DiskWriteBehindInstance>& instOut)
+{
+    resolveFile(fd, fileGenOut, instOut);
+    return prepareWriteSlotResolved(fd, pos, requireSlot, fileGenOut, instOut);
+}
+
+std::shared_ptr<DiskPageSlotState> DiskWriteBehindCore::prepareWriteSlotResolved(
+    int fd, ssize_t pos, bool requireSlot, uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst)
+{
+    if (!requireSlot && isCleanZeroQuotaInstance(inst))
+    {
+        return nullptr;
+    }
+
+    DiskPageKey const key{fd, fileGen, pos};
+    std::unique_lock<std::mutex> lock(mPageMutex);
+    auto it = mPages.find(key);
+    while (it != mPages.end() && it->second->retiring)
+    {
+        mPageCv.wait(lock);
+        it = mPages.find(key);
+    }
+    if (it != mPages.end())
+    {
+        ++it->second->enqueuedWrites;
+        return it->second;
+    }
+    if (!requireSlot && !isEmergencyFailedLocked(key))
+    {
+        return nullptr;
+    }
+    auto slot = std::make_shared<DiskPageSlotState>();
+    slot->key = key;
+    slot->ownerInstance = inst;
+    slot->enqueuedWrites = 1;
+    mPages.emplace(key, slot);
+    if (inst != nullptr)
+    {
+        inst->trackedSlots.fetch_add(1, std::memory_order_release);
+    }
+    mTrackedPages.store(mPages.size(), std::memory_order_release);
+    return slot;
+}
+
+void DiskWriteBehindCore::cancelPreparedWrite(std::shared_ptr<DiskPageSlotState> const& slot, bool markFailed) noexcept
+{
+    if (slot == nullptr)
+    {
+        return;
+    }
+    std::shared_ptr<StagedDiskPage> released;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (slot->enqueuedWrites > 0)
+        {
+            --slot->enqueuedWrites;
+        }
+        if (markFailed && !slot->erased && !slot->retiring)
+        {
+            uint64_t const failOrder = nextOrderSeq();
+            released = std::move(slot->stagedPage);
+            slot->stagedSeq = 0;
+            slot->flushPermanentlyFailed = false;
+            slot->failedOrder = std::max(slot->failedOrder, failOrder);
+            slot->failedSubmitOrder = std::max(slot->failedSubmitOrder, failOrder);
+            setSlotStateCounters(*slot, DiskPageState::kFailed, mStagedPages, mFailedPages);
+            slot->retainedFailureReported = false;
+        }
+        auto it = mPages.find(slot->key);
+        if (it != mPages.end() && it->second.get() == slot.get())
+        {
+            maybeGcSlotLocked(it);
+        }
+        mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+        mPageCv.notify_all();
+    }
+    released.reset();
+    notifyStateChange();
+}
+
+bool DiskWriteBehindCore::isKnownFailedForRead(int fd, ssize_t pos) const noexcept
+{
+    if (!hasTrackedState())
+    {
+        return false;
+    }
+    uint64_t fileGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> inst;
+    resolveFile(fd, fileGen, inst);
+    if (inst != nullptr && inst->effectiveLimit == 0 && inst->trackedSlots.load(std::memory_order_acquire) == 0
+        && !mHasEmergencyFailure.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    DiskPageKey const key{fd, fileGen, pos};
+    std::lock_guard<std::mutex> lock(mPageMutex);
+    if (isEmergencyFailedLocked(key))
+    {
+        return true;
+    }
+    auto it = mPages.find(key);
+    if (it == mPages.end())
+    {
+        return false;
+    }
+    auto const& slot = it->second;
+    return slot->state == DiskPageState::kFailed && slot->enqueuedWrites == 0;
+}
+
+bool DiskWriteBehindCore::hasUnsettledWrite(int fd, ssize_t pos) const noexcept
+{
+    if (!hasTrackedState())
+    {
+        return false;
+    }
+    uint64_t fileGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> inst;
+    resolveFile(fd, fileGen, inst);
+    if (inst != nullptr && inst->effectiveLimit == 0 && inst->trackedSlots.load(std::memory_order_acquire) == 0)
+    {
+        return false;
+    }
+    DiskPageKey const key{fd, fileGen, pos};
+    std::lock_guard<std::mutex> lock(mPageMutex);
+    auto it = mPages.find(key);
+    if (it == mPages.end())
+    {
+        return false;
+    }
+    auto const& slot = it->second;
+    return slot->enqueuedWrites > 0 || slot->state == DiskPageState::kStaging
+        || slot->state == DiskPageState::kDirectWriting
+        || (slot->state == DiskPageState::kOnDisk && slot->activePhysicalThreads > 0);
+}
+
+bool DiskWriteBehindCore::preflightReadSource(int fd, ssize_t pos) noexcept
+{
+    if (!hasTrackedState())
+    {
+        return true;
+    }
+    uint64_t fileGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> inst;
+    resolveFile(fd, fileGen, inst);
+    return preflightReadSourceResolved(fd, pos, fileGen, inst);
+}
+
+bool DiskWriteBehindCore::preflightReadSourceResolved(
+    int fd, ssize_t pos, uint64_t fileGen, std::shared_ptr<DiskWriteBehindInstance> const& inst) noexcept
+{
+    if (!hasTrackedState() || isCleanZeroQuotaInstance(inst))
+    {
+        return true;
+    }
+    DiskPageKey const key{fd, fileGen, pos};
+    char const* rejectReason = nullptr;
+    uint64_t rejectCount = 0;
+    {
+        std::unique_lock<std::mutex> lock(mPageMutex);
+        for (;;)
+        {
+            if (isEmergencyFailedLocked(key))
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "emergency_failed";
+                break;
+            }
+            auto it = mPages.find(key);
+            if (it == mPages.end())
+            {
+                return true;
+            }
+            auto const& slot = it->second;
+            if (slot->retiring)
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "slot_retiring";
+                break;
+            }
+            if (slot->enqueuedWrites == 0)
+            {
+                if (slot->state == DiskPageState::kStaged)
+                {
+                    return true;
+                }
+                if (slot->state == DiskPageState::kFailed)
+                {
+                    rejectCount = ++mRejectedFailedReads;
+                    rejectReason = "page_failed";
+                    break;
+                }
+                if (slot->state == DiskPageState::kOnDisk && slot->activePhysicalThreads == 0
+                    && slot->activeFailedUntrackedWriters == 0)
+                {
+                    return true;
+                }
+            }
+            auto waitSlot = slot;
+            waitSlot->urgentReaders.fetch_add(1, std::memory_order_acq_rel);
+            // Publish urgentReaders BEFORE promoting queued background writes outside mPageMutex so submit() and
+            // promoteSlot() linearize under DiskIoPoolCore::mMutex without nested locks or lost promotions.
+            lock.unlock();
+            notifyUrgentReader(fd, pos);
+            lock.lock();
+            auto it2 = mPages.find(key);
+            if (it2 != mPages.end() && it2->second.get() == waitSlot.get() && !waitSlot->retiring
+                && (waitSlot->enqueuedWrites > 0 || waitSlot->state == DiskPageState::kStaging
+                    || waitSlot->state == DiskPageState::kDirectWriting
+                    || (waitSlot->state == DiskPageState::kOnDisk
+                        && (waitSlot->activePhysicalThreads > 0 || waitSlot->activeFailedUntrackedWriters > 0))))
+            {
+                mPageCv.wait(lock);
+            }
+            waitSlot->urgentReaders.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+    logRejectedDiskRead("preflightReadSource", fd, fileGen, pos, rejectReason, rejectCount);
+    return false;
+}
+
+size_t DiskWriteBehindCore::processCapacityBytes() const noexcept
+{
+    return mCapacityAtomic.load(std::memory_order_acquire);
+}
+
+uint64_t DiskWriteBehindCore::activateStagedWrite(std::shared_ptr<DiskPageSlotState> const& slot) noexcept
+{
+    assert(slot != nullptr);
+    std::shared_ptr<StagedDiskPage> released;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (slot->enqueuedWrites > 0)
+        {
+            --slot->enqueuedWrites;
+        }
+        seq = ++slot->latestSeq;
+        if (!slot->erased && !slot->retiring)
+        {
+            released = std::move(slot->stagedPage);
+            slot->stagedSeq = 0;
+            slot->flushPermanentlyFailed = false;
+            setSlotStateCounters(*slot, DiskPageState::kStaging, mStagedPages, mFailedPages);
+            mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+            mPageCv.notify_all();
+        }
+    }
+    released.reset();
+    return seq;
+}
+
+bool DiskWriteBehindCore::publishStagedPage(
+    std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, std::shared_ptr<StagedDiskPage> page) noexcept
+{
+    assert(slot != nullptr);
+    std::shared_ptr<StagedDiskPage> released;
+    bool published = false;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (!slot->erased && !slot->retiring && seq == slot->latestSeq)
+        {
+            released = std::move(slot->stagedPage);
+            slot->stagedPage = std::move(page);
+            slot->stagedSeq = seq;
+            slot->flushPermanentlyFailed = false;
+            slot->retainedFailureReported = false;
+            setSlotStateCounters(*slot, DiskPageState::kStaged, mStagedPages, mFailedPages);
+            published = true;
+            mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+            mPageCv.notify_all();
+        }
+        else
+        {
+            released = std::move(page);
+        }
+    }
+    released.reset();
+    if (published)
+    {
+        notifyStateChange();
+    }
+    return published;
+}
+
+bool DiskWriteBehindCore::fallbackStagedToDirect(
+    std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, size_t piecesPerTask) noexcept
+{
+    assert(slot != nullptr);
+    std::shared_ptr<StagedDiskPage> released;
+    bool active = false;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (!slot->erased && !slot->retiring && seq == slot->latestSeq)
+        {
+            released = std::move(slot->stagedPage);
+            slot->stagedSeq = 0;
+            slot->flushPermanentlyFailed = false;
+            setSlotStateCounters(*slot, DiskPageState::kDirectWriting, mStagedPages, mFailedPages);
+            slot->directWriteRemainingPieces = piecesPerTask;
+            slot->directWriteFailed = false;
+            active = true;
+            mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+            mPageCv.notify_all();
+        }
+    }
+    released.reset();
+    return active;
+}
+
+uint64_t DiskWriteBehindCore::activateDirectWrite(
+    std::shared_ptr<DiskPageSlotState> const& slot, size_t piecesPerTask) noexcept
+{
+    assert(slot != nullptr);
+    std::shared_ptr<StagedDiskPage> released;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (slot->enqueuedWrites > 0)
+        {
+            --slot->enqueuedWrites;
+        }
+        seq = ++slot->latestSeq;
+        if (!slot->erased && !slot->retiring)
+        {
+            released = std::move(slot->stagedPage);
+            slot->stagedSeq = 0;
+            slot->flushPermanentlyFailed = false;
+            setSlotStateCounters(*slot, DiskPageState::kDirectWriting, mStagedPages, mFailedPages);
+            slot->directWriteRemainingPieces = piecesPerTask;
+            slot->directWriteFailed = false;
+            mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+            mPageCv.notify_all();
+        }
+    }
+    released.reset();
+    return seq;
+}
+
+DiskPageOpStatus DiskWriteBehindCore::tryBeginDirectWritePiece(
+    std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, uint64_t& observedEpochOut) noexcept
+{
+    assert(slot != nullptr);
+    std::lock_guard<std::mutex> lock(mPageMutex);
+    if (slot->erased || slot->retiring || seq < slot->latestSeq)
+    {
+        return DiskPageOpStatus::kSuperseded;
+    }
+    if (slot->activeReaders > 0 || slot->activeFailedUntrackedWriters > 0
+        || (slot->activePhysicalThreads > 0 && slot->activePhysicalSeq != seq))
+    {
+        observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
+        return DiskPageOpStatus::kWaitOlder;
+    }
+    slot->activePhysicalSeq = seq;
+    ++slot->activePhysicalThreads;
+    return DiskPageOpStatus::kStart;
+}
+
+void DiskWriteBehindCore::endDirectWritePiece(
+    std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, bool pieceOk, bool ranPhysical) noexcept
+{
+    assert(slot != nullptr);
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (ranPhysical)
+        {
+            assert(slot->activePhysicalThreads > 0);
+            --slot->activePhysicalThreads;
+            if (slot->activePhysicalThreads == 0)
+            {
+                slot->activePhysicalSeq = 0;
+            }
+        }
+        if (!slot->erased && !slot->retiring && seq == slot->latestSeq && slot->state == DiskPageState::kDirectWriting)
+        {
+            if (!pieceOk)
+            {
+                slot->directWriteFailed = true;
+            }
+            if (slot->directWriteRemainingPieces > 0)
+            {
+                --slot->directWriteRemainingPieces;
+            }
+            if (slot->directWriteRemainingPieces == 0)
+            {
+                if (slot->directWriteFailed)
+                {
+                    uint64_t const failOrder = nextOrderSeq();
+                    slot->failedOrder = std::max(slot->failedOrder, failOrder);
+                    slot->failedSubmitOrder = std::max(slot->failedSubmitOrder, failOrder);
+                    setSlotStateCounters(*slot, DiskPageState::kFailed, mStagedPages, mFailedPages);
+                    slot->retainedFailureReported = false;
+                }
+                else
+                {
+                    slot->failedSubmitOrder = 0;
+                    slot->failedOrder = 0;
+                    setSlotStateCounters(*slot, DiskPageState::kOnDisk, mStagedPages, mFailedPages);
+                    slot->retainedFailureReported = false;
+                    // Clear any prior emergency entry for this exact key now that a full write succeeded.
+                    clearEmergencyFailureKeyLocked(slot->key);
+                }
+            }
+        }
+        auto it = mPages.find(slot->key);
+        if (it != mPages.end() && it->second.get() == slot.get())
+        {
+            maybeGcSlotLocked(it);
+        }
+        mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+        mPageCv.notify_all();
+    }
+    notifyStateChange();
+}
+
+DiskPageOpStatus DiskWriteBehindCore::tryBeginFlush(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
+    StagedDiskPage const* page, uint64_t& observedEpochOut) noexcept
+{
+    assert(slot != nullptr);
+    std::lock_guard<std::mutex> lock(mPageMutex);
+    if (slot->erased || slot->retiring || slot->stagedPage.get() != page || slot->stagedSeq != seq
+        || seq != slot->latestSeq)
+    {
+        return DiskPageOpStatus::kSuperseded;
+    }
+    if (slot->activeReaders > 0 || slot->activePhysicalThreads > 0 || slot->activeFailedUntrackedWriters > 0)
+    {
+        observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
+        return DiskPageOpStatus::kWaitOlder;
+    }
+    slot->activePhysicalSeq = seq;
+    ++slot->activePhysicalThreads;
+    return DiskPageOpStatus::kStart;
+}
+
+void DiskWriteBehindCore::endFlush(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq,
+    StagedDiskPage const* page, bool written, bool permanentFailure) noexcept
+{
+    assert(slot != nullptr);
+    std::shared_ptr<StagedDiskPage> released;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        assert(slot->activePhysicalThreads > 0);
+        --slot->activePhysicalThreads;
+        if (slot->activePhysicalThreads == 0)
+        {
+            slot->activePhysicalSeq = 0;
+        }
+        if (!slot->erased && !slot->retiring && slot->stagedPage.get() == page && slot->stagedSeq == seq)
+        {
+            if (written)
+            {
+                released = std::move(slot->stagedPage);
+                slot->stagedSeq = 0;
+                slot->flushPermanentlyFailed = false;
+                if (seq == slot->latestSeq && slot->state == DiskPageState::kStaged)
+                {
+                    setSlotStateCounters(*slot, DiskPageState::kOnDisk, mStagedPages, mFailedPages);
+                    slot->retainedFailureReported = false;
+                    clearEmergencyFailureKeyLocked(slot->key);
+                }
+            }
+            else if (permanentFailure)
+            {
+                // Keep slot->stagedPage intact so subsequent reads still receive the complete new copy.
+                slot->flushPermanentlyFailed = true;
+                ++mFlushPermanentFailures;
+            }
+        }
+        auto it = mPages.find(slot->key);
+        if (it != mPages.end() && it->second.get() == slot.get())
+        {
+            maybeGcSlotLocked(it);
+        }
+        mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+        mPageCv.notify_all();
+    }
+    released.reset();
+    notifyStateChange();
+}
+
+DiskReadBeginStatus DiskWriteBehindCore::tryBeginReadTask(int fd, ssize_t pos, DiskReadTaskPin& pin,
+    std::shared_ptr<StagedDiskPage>& stagedOut, uint64_t& observedEpochOut, uint64_t preResolvedFileGeneration) noexcept
+{
+    if (pin.singlePiece && !hasTrackedState())
+    {
+        pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
+        return DiskReadBeginStatus::kReadFromDisk;
+    }
+    if (!hasTrackedState())
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (pin.kind == DiskReadTaskPin::Kind::kUnpinned)
+        {
+            if (!hasTrackedState())
+            {
+                pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
+                return DiskReadBeginStatus::kReadFromDisk;
+            }
+        }
+        else if (pin.kind == DiskReadTaskPin::Kind::kDiskUntracked || pin.kind == DiskReadTaskPin::Kind::kDiskPinned)
+        {
+            return DiskReadBeginStatus::kReadFromDisk;
+        }
+        else if (pin.kind == DiskReadTaskPin::Kind::kStaged)
+        {
+            stagedOut = pin.stagedPage;
+            return DiskReadBeginStatus::kServeFromStaged;
+        }
+        else if (pin.kind == DiskReadTaskPin::Kind::kFailed)
+        {
+            return DiskReadBeginStatus::kFailed;
+        }
+    }
+
+    uint64_t fileGen = preResolvedFileGeneration;
+    if (fileGen == 0)
+    {
+        std::shared_ptr<DiskWriteBehindInstance> inst;
+        resolveFile(fd, fileGen, inst);
+        if (pin.singlePiece && isCleanZeroQuotaInstance(inst))
+        {
+            pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
+            return DiskReadBeginStatus::kReadFromDisk;
+        }
+    }
+    DiskPageKey const key{fd, fileGen, pos};
+    char const* rejectReason = nullptr;
+    uint64_t rejectCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        switch (pin.kind)
+        {
+        case DiskReadTaskPin::Kind::kDiskUntracked:
+        case DiskReadTaskPin::Kind::kDiskPinned: return DiskReadBeginStatus::kReadFromDisk;
+        case DiskReadTaskPin::Kind::kStaged: stagedOut = pin.stagedPage; return DiskReadBeginStatus::kServeFromStaged;
+        case DiskReadTaskPin::Kind::kFailed: return DiskReadBeginStatus::kFailed;
+        case DiskReadTaskPin::Kind::kUnpinned: break;
+        }
+
+        if (isEmergencyFailedLocked(key))
+        {
+            rejectCount = ++mRejectedFailedReads;
+            rejectReason = "emergency_failed";
+            pin.kind = DiskReadTaskPin::Kind::kFailed;
+        }
+        else
+        {
+            auto it = mPages.find(key);
+            if (it == mPages.end())
+            {
+                pin.kind = DiskReadTaskPin::Kind::kDiskUntracked;
+                return DiskReadBeginStatus::kReadFromDisk;
+            }
+            auto const& slot = it->second;
+            if (slot->retiring)
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "slot_retiring";
+                pin.kind = DiskReadTaskPin::Kind::kFailed;
+            }
+            else
+            {
+                switch (slot->state)
+                {
+                case DiskPageState::kStaged:
+                    pin.kind = DiskReadTaskPin::Kind::kStaged;
+                    pin.stagedPage = slot->stagedPage;
+                    stagedOut = pin.stagedPage;
+                    return DiskReadBeginStatus::kServeFromStaged;
+                case DiskPageState::kFailed:
+                    rejectCount = ++mRejectedFailedReads;
+                    rejectReason = "page_failed";
+                    pin.kind = DiskReadTaskPin::Kind::kFailed;
+                    break;
+                case DiskPageState::kStaging:
+                case DiskPageState::kDirectWriting:
+                    observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
+                    return DiskReadBeginStatus::kWaitOlder;
+                case DiskPageState::kOnDisk:
+                    if (slot->activePhysicalThreads > 0 || slot->activeFailedUntrackedWriters > 0)
+                    {
+                        observedEpochOut = mStateEpoch.load(std::memory_order_acquire);
+                        return DiskReadBeginStatus::kWaitOlder;
+                    }
+                    ++slot->activeReaders;
+                    pin.kind = DiskReadTaskPin::Kind::kDiskPinned;
+                    pin.pinnedSlot = slot;
+                    return DiskReadBeginStatus::kReadFromDisk;
+                }
+            }
+        }
+    }
+    if (rejectReason != nullptr)
+    {
+        logRejectedDiskRead("tryBeginReadTask", fd, fileGen, pos, rejectReason, rejectCount);
+    }
+    return DiskReadBeginStatus::kFailed;
+}
+
+void DiskWriteBehindCore::endReadTaskPiece(DiskReadTaskPin& pin) noexcept
+{
+    if (pin.singlePiece && pin.kind == DiskReadTaskPin::Kind::kDiskUntracked)
+    {
+        pin.remainingPieces = 0;
+        return;
+    }
+    std::shared_ptr<StagedDiskPage> releasedStaged;
+    bool stateChanged = false;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (pin.remainingPieces > 0)
+        {
+            --pin.remainingPieces;
+        }
+        if (pin.remainingPieces == 0)
+        {
+            if (pin.kind == DiskReadTaskPin::Kind::kDiskPinned && pin.pinnedSlot != nullptr)
+            {
+                assert(pin.pinnedSlot->activeReaders > 0);
+                --pin.pinnedSlot->activeReaders;
+                auto it = mPages.find(pin.pinnedSlot->key);
+                if (it != mPages.end() && it->second.get() == pin.pinnedSlot.get())
+                {
+                    maybeGcSlotLocked(it);
+                }
+                pin.pinnedSlot.reset();
+                mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+                mPageCv.notify_all();
+                stateChanged = true;
+            }
+            releasedStaged = std::move(pin.stagedPage);
+        }
+    }
+    releasedStaged.reset();
+    if (stateChanged)
+    {
+        notifyStateChange();
+    }
+}
+
+void DiskWriteBehindCore::recordUntrackedWriteFailure(int fd, uint64_t fileGeneration, ssize_t pos,
+    uint64_t submitOrder, DiskUntrackedFailurePin* pinOut, bool isRepeatPiece) noexcept
+{
+    uint64_t resolvedGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
+    resolveFile(fd, resolvedGen, resolvedInst);
+    if (fileGeneration == 0 && resolvedGen != 0)
+    {
+        fileGeneration = resolvedGen;
+    }
+    if (resolvedGen != fileGeneration)
+    {
+        resolvedInst.reset();
+    }
+
+    uint64_t const failOrder = nextOrderSeq();
+    uint64_t const effectiveSubmitOrder = submitOrder != 0 ? submitOrder : failOrder;
+    DiskPageKey const key{fd, fileGeneration, pos};
+    std::shared_ptr<StagedDiskPage> released;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        auto it = mPages.find(key);
+        if (it != mPages.end())
+        {
+            auto& slot = it->second;
+            if (pinOut != nullptr && pinOut->slot == nullptr && !pinOut->emergency)
+            {
+                ++slot->activeFailedUntrackedWriters;
+                pinOut->slot = slot;
+                changed = true;
+            }
+            if (!slot->retiring)
+            {
+                slot->failedOrder = std::max(slot->failedOrder, failOrder);
+                if (isRepeatPiece)
+                {
+                    if (slot->state == DiskPageState::kFailed)
+                    {
+                        slot->failedSubmitOrder = std::max(slot->failedSubmitOrder, effectiveSubmitOrder);
+                    }
+                }
+                else if (slot->state != DiskPageState::kStaged
+                    && (slot->state != DiskPageState::kFailed || effectiveSubmitOrder > slot->failedSubmitOrder))
+                {
+                    released = std::move(slot->stagedPage);
+                    ++slot->latestSeq;
+                    slot->stagedSeq = 0;
+                    slot->flushPermanentlyFailed = false;
+                    slot->failedSubmitOrder = std::max(slot->failedSubmitOrder, effectiveSubmitOrder);
+                    setSlotStateCounters(*slot, DiskPageState::kFailed, mStagedPages, mFailedPages);
+                    slot->retainedFailureReported = false;
+                    changed = true;
+                }
+            }
+        }
+        else
+        {
+            try
+            {
+                auto slot = std::make_shared<DiskPageSlotState>();
+                slot->key = key;
+                slot->ownerInstance = resolvedInst;
+                slot->failedSubmitOrder = effectiveSubmitOrder;
+                slot->failedOrder = failOrder;
+                slot->retainedFailureReported = false;
+                if (pinOut != nullptr && pinOut->slot == nullptr && !pinOut->emergency)
+                {
+                    slot->activeFailedUntrackedWriters = 1;
+                    pinOut->slot = slot;
+                }
+                auto [insertedIt, inserted] = mPages.emplace(key, std::move(slot));
+                (void) inserted;
+                setSlotStateCounters(*insertedIt->second, DiskPageState::kFailed, mStagedPages, mFailedPages);
+                if (resolvedInst != nullptr)
+                {
+                    resolvedInst->trackedSlots.fetch_add(1, std::memory_order_release);
+                }
+                mTrackedPages.store(mPages.size(), std::memory_order_release);
+                changed = true;
+            }
+            catch (...)
+            {
+                bool const pinActive = (pinOut != nullptr && pinOut->slot == nullptr && !pinOut->emergency);
+                recordEmergencyFailureLocked(key, effectiveSubmitOrder, failOrder, pinActive);
+                if (pinActive)
+                {
+                    pinOut->emergency = true;
+                }
+                changed = true;
+                try
+                {
+                    TLLM_LOG_ERROR(
+                        "[kvCacheManagerV2Utils] failed to allocate slot for failed disk write; recorded in "
+                        "fail-closed fallback\n");
+                }
+                catch (...)
+                {
+                }
+            }
+        }
+        if (changed)
+        {
+            mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+            mPageCv.notify_all();
+        }
+    }
+    released.reset();
+    if (changed)
+    {
+        notifyStateChange();
+    }
+}
+
+void DiskWriteBehindCore::endUntrackedWriteFailure(
+    int fd, uint64_t fileGeneration, ssize_t pos, DiskUntrackedFailurePin& pin) noexcept
+{
+    if (pin.slot == nullptr && !pin.emergency)
+    {
+        return;
+    }
+
+    uint64_t const doneOrder = nextOrderSeq();
+    if (pin.emergency && fileGeneration == 0)
+    {
+        uint64_t resolvedGen = 0;
+        std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
+        resolveFile(fd, resolvedGen, resolvedInst);
+        if (resolvedGen != 0)
+        {
+            fileGeneration = resolvedGen;
+        }
+    }
+    DiskPageKey const key{fd, fileGeneration, pos};
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (pin.slot != nullptr)
+        {
+            assert(pin.slot->activeFailedUntrackedWriters > 0);
+            --pin.slot->activeFailedUntrackedWriters;
+            pin.slot->failedOrder = std::max(pin.slot->failedOrder, doneOrder);
+            auto it = mPages.find(pin.slot->key);
+            if (it != mPages.end() && it->second.get() == pin.slot.get())
+            {
+                maybeGcSlotLocked(it);
+            }
+            pin.slot.reset();
+        }
+        else if (pin.emergency)
+        {
+            for (size_t i = 0; i < mEmergencyFailedCount; ++i)
+            {
+                if (mEmergencyFailed[i].key == key)
+                {
+                    if (mEmergencyFailed[i].activeFailedUntrackedWriters > 0)
+                    {
+                        --mEmergencyFailed[i].activeFailedUntrackedWriters;
+                    }
+                    mEmergencyFailed[i].failedOrder = std::max(mEmergencyFailed[i].failedOrder, doneOrder);
+                    break;
+                }
+            }
+            pin.emergency = false;
+        }
+        mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+        mPageCv.notify_all();
+    }
+    notifyStateChange();
+}
+
+void DiskWriteBehindCore::clearUntrackedWriteFailure(
+    int fd, uint64_t fileGeneration, ssize_t pos, uint64_t submitOrder, uint64_t startOrder) noexcept
+{
+    if (!hasFailureState() || submitOrder == 0)
+    {
+        return;
+    }
+
+    uint64_t resolvedGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
+    resolveFile(fd, resolvedGen, resolvedInst);
+    if (fileGeneration == 0 && resolvedGen != 0)
+    {
+        fileGeneration = resolvedGen;
+    }
+
+    DiskPageKey const key{fd, fileGeneration, pos};
+    bool cleared = false;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (!mEmergencyFailedOverflow && mEmergencyFailedCount > 0)
+        {
+            size_t writeIdx = 0;
+            for (size_t i = 0; i < mEmergencyFailedCount; ++i)
+            {
+                auto& entry = mEmergencyFailed[i];
+                if (entry.key == key && submitOrder <= entry.failedSubmitOrder)
+                {
+                    entry.failedOrder = std::max(entry.failedOrder, nextOrderSeq());
+                    mEmergencyFailed[writeIdx++] = entry;
+                }
+                else if (entry.key == key && entry.activeFailedUntrackedWriters == 0 && startOrder != 0
+                    && submitOrder > entry.failedSubmitOrder && startOrder > entry.failedOrder)
+                {
+                    cleared = true;
+                }
+                else
+                {
+                    mEmergencyFailed[writeIdx++] = entry;
+                }
+            }
+            mEmergencyFailedCount = writeIdx;
+            if (mEmergencyFailedCount == 0 && !mEmergencyFailedOverflow)
+            {
+                mHasEmergencyFailure.store(false, std::memory_order_release);
+            }
+        }
+
+        auto it = mPages.find(key);
+        if (it != mPages.end())
+        {
+            auto& slot = it->second;
+            if (!slot->retiring && slot->state == DiskPageState::kFailed)
+            {
+                if (submitOrder <= slot->failedSubmitOrder)
+                {
+                    slot->failedOrder = std::max(slot->failedOrder, nextOrderSeq());
+                }
+                else if (startOrder != 0 && slot->enqueuedWrites == 0 && slot->activePhysicalThreads == 0
+                    && slot->activeReaders == 0 && slot->activeFailedUntrackedWriters == 0
+                    && slot->stagedPage == nullptr && startOrder > slot->failedOrder)
+                {
+                    ++slot->latestSeq;
+                    slot->failedSubmitOrder = 0;
+                    slot->failedOrder = 0;
+                    slot->flushPermanentlyFailed = false;
+                    slot->retainedFailureReported = false;
+                    setSlotStateCounters(*slot, DiskPageState::kOnDisk, mStagedPages, mFailedPages);
+                    maybeGcSlotLocked(it);
+                    cleared = true;
+                }
+            }
+        }
+
+        if (cleared)
+        {
+            mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+            mPageCv.notify_all();
+        }
+    }
+    if (cleared)
+    {
+        notifyStateChange();
+    }
+}
+
+bool DiskWriteBehindCore::checkUntrackedReadAllowed(int fd, ssize_t pos, uint64_t fileGeneration) noexcept
+{
+    if (mFailedPages.load(std::memory_order_acquire) == 0 && !mHasEmergencyFailure.load(std::memory_order_acquire))
+    {
+        return true;
+    }
+
+    uint64_t resolvedGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
+    resolveFile(fd, resolvedGen, resolvedInst);
+    if (fileGeneration == 0 && resolvedGen != 0)
+    {
+        fileGeneration = resolvedGen;
+    }
+    DiskPageKey const key{fd, fileGeneration, pos};
+    char const* rejectReason = nullptr;
+    uint64_t rejectCount = 0;
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        if (isEmergencyFailedLocked(key))
+        {
+            rejectCount = ++mRejectedFailedReads;
+            rejectReason = "emergency_failed";
+        }
+        else
+        {
+            auto it = mPages.find(key);
+            if (it != mPages.end() && (it->second->retiring || it->second->state == DiskPageState::kFailed))
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = it->second->retiring ? "slot_retiring" : "page_failed";
+            }
+        }
+    }
+    if (rejectReason != nullptr)
+    {
+        logRejectedDiskRead("checkUntrackedReadAllowed", fd, fileGeneration, pos, rejectReason, rejectCount);
+        return false;
+    }
+    return true;
+}
+
+void DiskWriteBehindCore::waitSlotWritable(std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq) noexcept
+{
+    if (slot == nullptr)
+    {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(mPageMutex);
+    mPageCv.wait(lock,
+        [&]()
+        {
+            if (slot->erased || slot->retiring || seq < slot->latestSeq)
+            {
+                return true;
+            }
+            return slot->activeReaders == 0 && slot->activeFailedUntrackedWriters == 0
+                && (slot->activePhysicalThreads == 0 || slot->activePhysicalSeq == seq);
+        });
+}
+
+void DiskWriteBehindCore::waitSlotReadable(int fd, ssize_t pos) noexcept
+{
+    if (!hasTrackedState())
+    {
+        return;
+    }
+    uint64_t fileGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> inst;
+    resolveFile(fd, fileGen, inst);
+    DiskPageKey const key{fd, fileGen, pos};
+    std::unique_lock<std::mutex> lock(mPageMutex);
+    mPageCv.wait(lock,
+        [&]()
+        {
+            if (isEmergencyFailedLocked(key))
+            {
+                return true;
+            }
+            auto it = mPages.find(key);
+            if (it == mPages.end())
+            {
+                return true;
+            }
+            auto const& slot = it->second;
+            return slot->state == DiskPageState::kStaged || slot->state == DiskPageState::kFailed
+                || (slot->state == DiskPageState::kOnDisk && slot->activePhysicalThreads == 0
+                    && slot->activeFailedUntrackedWriters == 0);
+        });
+}
+
+bool DiskWriteBehindCore::readPageSync(int fd, ssize_t pos, void* dst, ssize_t numBytes) noexcept
+{
+    if (!hasTrackedState())
+    {
+        return diskReadAll(fd, pos, dst, numBytes);
+    }
+
+    uint64_t fileGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> inst;
+    resolveFile(fd, fileGen, inst);
+    if (inst != nullptr && inst->effectiveLimit == 0 && inst->trackedSlots.load(std::memory_order_acquire) == 0
+        && !mHasEmergencyFailure.load(std::memory_order_acquire))
+    {
+        return diskReadAll(fd, pos, dst, numBytes);
+    }
+    DiskPageKey const key{fd, fileGen, pos};
+
+    std::shared_ptr<StagedDiskPage> staged;
+    std::shared_ptr<DiskPageSlotState> pinned;
+    char const* rejectReason = nullptr;
+    uint64_t rejectCount = 0;
+    {
+        std::unique_lock<std::mutex> lock(mPageMutex);
+        for (;;)
+        {
+            if (isEmergencyFailedLocked(key))
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "emergency_failed";
+                break;
+            }
+            auto it = mPages.find(key);
+            if (it == mPages.end())
+            {
+                break;
+            }
+            auto const& slot = it->second;
+            if (slot->retiring)
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "slot_retiring";
+                break;
+            }
+            // Wait only for already-activated writes; never block on enqueuedWrites, which may belong to a later
+            // write queued behind this read callback on the same CUDA stream.
+            if (slot->state == DiskPageState::kStaging || slot->state == DiskPageState::kDirectWriting)
+            {
+                mPageCv.wait(lock);
+                continue;
+            }
+            if (slot->state == DiskPageState::kStaged)
+            {
+                staged = slot->stagedPage;
+                break;
+            }
+            if (slot->state == DiskPageState::kFailed)
+            {
+                rejectCount = ++mRejectedFailedReads;
+                rejectReason = "page_failed";
+                break;
+            }
+            if (slot->activePhysicalThreads > 0 || slot->activeFailedUntrackedWriters > 0)
+            {
+                mPageCv.wait(lock);
+                continue;
+            }
+            ++slot->activeReaders;
+            pinned = slot;
+            break;
+        }
+    }
+    if (rejectReason != nullptr)
+    {
+        logRejectedDiskRead("readPageSync", fd, fileGen, pos, rejectReason, rejectCount);
+        return false;
+    }
+
+    if (staged != nullptr)
+    {
+        assert(static_cast<ssize_t>(staged->size()) == numBytes);
+        std::memcpy(dst, staged->data(), static_cast<size_t>(numBytes));
+        staged.reset();
+        return true;
+    }
+
+    bool const ok = diskReadAll(fd, pos, dst, numBytes);
+    if (pinned != nullptr)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mPageMutex);
+            assert(pinned->activeReaders > 0);
+            --pinned->activeReaders;
+            auto it = mPages.find(pinned->key);
+            if (it != mPages.end() && it->second.get() == pinned.get())
+            {
+                maybeGcSlotLocked(it);
+            }
+            mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+            mPageCv.notify_all();
+        }
+        notifyStateChange();
+    }
+    return ok;
+}
+
+bool DiskWriteBehindCore::writePageSync(std::shared_ptr<DiskPageSlotState> const& slot, int fd, uint64_t fileGeneration,
+    ssize_t pos, void const* src, ssize_t numBytes) noexcept
+{
+    if (slot == nullptr && !hasTrackedState())
+    {
+        bool const ok = !takeInjectedDiskWriteFailure() && diskWriteAll(fd, pos, src, numBytes);
+        if (!ok)
+        {
+            recordUntrackedWriteFailure(fd, fileGeneration, pos);
+        }
+        return ok;
+    }
+
+    std::shared_ptr<DiskPageSlotState> activeSlot = slot;
+    if (activeSlot == nullptr)
+    {
+        std::shared_ptr<DiskWriteBehindInstance> resolvedInst;
+        if (fileGeneration == 0 || mHasEmergencyFailure.load(std::memory_order_acquire))
+        {
+            uint64_t resolvedGen = 0;
+            resolveFile(fd, resolvedGen, resolvedInst);
+            if (fileGeneration == 0)
+            {
+                fileGeneration = resolvedGen;
+            }
+            if (resolvedGen != fileGeneration)
+            {
+                resolvedInst.reset();
+            }
+        }
+        // Tracked state exists elsewhere; check whether this specific key has an entry or emergency failure.
+        DiskPageKey const key{fd, fileGeneration, pos};
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        auto it = mPages.find(key);
+        if (it != mPages.end() && !it->second->retiring)
+        {
+            activeSlot = it->second;
+            ++activeSlot->enqueuedWrites;
+        }
+        else if (it == mPages.end() && !mEmergencyFailedOverflow && isEmergencyFailedLocked(key))
+        {
+            try
+            {
+                auto newSlot = std::make_shared<DiskPageSlotState>();
+                newSlot->key = key;
+                newSlot->ownerInstance = resolvedInst;
+                newSlot->enqueuedWrites = 1;
+                mPages.emplace(key, newSlot);
+                if (resolvedInst != nullptr)
+                {
+                    resolvedInst->trackedSlots.fetch_add(1, std::memory_order_release);
+                }
+                mTrackedPages.store(mPages.size(), std::memory_order_release);
+                activeSlot = std::move(newSlot);
+            }
+            catch (...)
+            {
+                // Stay fail-closed in mEmergencyFailed if slot allocation still fails under OOM.
+            }
+        }
+    }
+    if (activeSlot == nullptr)
+    {
+        bool const ok = !takeInjectedDiskWriteFailure() && diskWriteAll(fd, pos, src, numBytes);
+        if (!ok)
+        {
+            recordUntrackedWriteFailure(fd, fileGeneration, pos);
+        }
+        return ok;
+    }
+
+    uint64_t const seq = activateDirectWrite(activeSlot, /*piecesPerTask=*/1);
+    for (;;)
+    {
+        uint64_t observedEpoch = 0;
+        DiskPageOpStatus const status = tryBeginDirectWritePiece(activeSlot, seq, observedEpoch);
+        if (status == DiskPageOpStatus::kSuperseded)
+        {
+            endDirectWritePiece(activeSlot, seq, /*pieceOk=*/true, /*ranPhysical=*/false);
+            return true;
+        }
+        if (status == DiskPageOpStatus::kStart)
+        {
+            break;
+        }
+        waitSlotWritable(activeSlot, seq);
+    }
+
+    invokePhysicalWriteHook(fd, pos, seq, /*isFlush=*/false);
+    bool const ok = !takeInjectedDiskWriteFailure() && diskWriteAll(fd, pos, src, numBytes);
+    endDirectWritePiece(activeSlot, seq, ok, /*ranPhysical=*/true);
+    return ok;
+}
+
+bool DiskWriteBehindCore::consumeFailedWrite(int fd, ssize_t pos) noexcept
+{
+    if (!hasTrackedState())
+    {
+        return false;
+    }
+    uint64_t fileGen = 0;
+    std::shared_ptr<DiskWriteBehindInstance> inst;
+    resolveFile(fd, fileGen, inst);
+    if (inst != nullptr && inst->effectiveLimit == 0 && inst->trackedSlots.load(std::memory_order_acquire) == 0
+        && !mHasEmergencyFailure.load(std::memory_order_acquire))
+    {
+        return false;
+    }
+    DiskPageKey const key{fd, fileGen, pos};
+    std::lock_guard<std::mutex> lock(mPageMutex);
+    if (isEmergencyFailedLocked(key))
+    {
+        return true;
+    }
+    auto it = mPages.find(key);
+    if (it == mPages.end())
+    {
+        return false;
+    }
+    auto& slot = it->second;
+    if (slot->state == DiskPageState::kFailed && !slot->retainedFailureReported)
+    {
+        // Report once for retained-copy invalidation while keeping state == kFailed so normal reads remain rejected.
+        slot->retainedFailureReported = true;
+        return true;
+    }
+    return false;
+}
+
+void DiskWriteBehindCore::discardPages(int fd, ssize_t minPos, uint64_t fileGeneration) noexcept
+{
+    if (!hasTrackedState())
+    {
+        return;
+    }
+    if (fileGeneration == 0)
+    {
+        std::shared_ptr<DiskWriteBehindInstance> inst;
+        resolveFile(fd, fileGeneration, inst);
+    }
+
+    DiskPageKey const startKey{fd, fileGeneration, fileGeneration != 0 ? minPos : std::numeric_limits<ssize_t>::min()};
+    constexpr size_t kReleaseBatchSize = 64;
+    std::array<std::shared_ptr<StagedDiskPage>, kReleaseBatchSize> releaseBatch;
+    size_t batchCount = 0;
+    bool changed = false;
+
+    auto releaseStagedBatch = [&]() noexcept
+    {
+        for (size_t i = 0; i < batchCount; ++i)
+        {
+            releaseBatch[i].reset();
+        }
+        batchCount = 0;
+    };
+
+    {
+        std::unique_lock<std::mutex> lock(mPageMutex);
+        bool sweptFromStart = true;
+        DiskPageKey cursorKey = startKey;
+        for (;;)
+        {
+            bool busy = false;
+            bool hitBatchLimit = false;
+            bool erasedAny = false;
+            DiskPageKey resumeKey = startKey;
+
+            auto it = mPages.lower_bound(cursorKey);
+            while (it != mPages.end() && it->first.fd == fd
+                && (fileGeneration == 0 || it->first.fileGeneration == fileGeneration))
+            {
+                if (it->first.pos < minPos)
+                {
+                    ++it;
+                    continue;
+                }
+                auto& slot = it->second;
+                slot->retiring.store(true, std::memory_order_release);
+                if (slot->activePhysicalThreads > 0 || slot->activeReaders > 0
+                    || slot->activeFailedUntrackedWriters > 0)
+                {
+                    busy = true;
+                    ++it;
+                    continue;
+                }
+                if (slot->stagedPage != nullptr)
+                {
+                    if (batchCount == kReleaseBatchSize)
+                    {
+                        hitBatchLimit = true;
+                        resumeKey = it->first;
+                        break;
+                    }
+                    releaseBatch[batchCount++] = std::move(slot->stagedPage);
+                }
+                slot->stagedSeq = 0;
+                slot->flushPermanentlyFailed = false;
+                setSlotStateCounters(*slot, DiskPageState::kOnDisk, mStagedPages, mFailedPages);
+                if (slot->ownerInstance != nullptr)
+                {
+                    slot->ownerInstance->trackedSlots.fetch_sub(1, std::memory_order_acq_rel);
+                }
+                slot->erased.store(true, std::memory_order_release);
+                it = mPages.erase(it);
+                erasedAny = true;
+                changed = true;
+            }
+            if (erasedAny)
+            {
+                mTrackedPages.store(mPages.size(), std::memory_order_release);
+                mStateEpoch.fetch_add(1, std::memory_order_acq_rel);
+                mPageCv.notify_all();
+            }
+            if (hitBatchLimit)
+            {
+                lock.unlock();
+                releaseStagedBatch();
+                sweptFromStart = false;
+                cursorKey = resumeKey;
+                lock.lock();
+                continue;
+            }
+            if (!sweptFromStart && !busy)
+            {
+                sweptFromStart = true;
+                cursorKey = startKey;
+                continue;
+            }
+            if (busy)
+            {
+                if (batchCount > 0)
+                {
+                    lock.unlock();
+                    releaseStagedBatch();
+                    lock.lock();
+                }
+                else
+                {
+                    mPageCv.wait(lock);
+                }
+                sweptFromStart = true;
+                cursorKey = startKey;
+                continue;
+            }
+            clearEmergencyFailuresForFileLocked(fd, fileGeneration, minPos);
+            break;
+        }
+    }
+    releaseStagedBatch();
+    if (changed)
+    {
+        notifyStateChange();
+    }
+}
+
+size_t DiskWriteBehindCore::stagedPageCount() const noexcept
+{
+    return mStagedPages.load(std::memory_order_acquire);
+}
+
+DiskWriteBehindStats DiskWriteBehindCore::stats(bool reset) noexcept
+{
+    DiskWriteBehindStats s{};
+    {
+        std::lock_guard<std::mutex> lock(mQuotaMutex);
+        s.processCapacityBytes = mCapacity;
+        s.logicalReservedBytes = mLogicalReservedTotal;
+        s.activePositiveInstances = mActivePositiveInstances;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        s.liveAllocatedBytes = mLiveAllocatedBytes;
+        s.allocatingBytes = mAllocatingBytes;
+        s.freeBytes = mFreeBytes;
+        s.releasingBytes = mReleasingBytes;
+        s.peakPhysicalBytes = mPeakPhysicalBytes;
+        s.bufferAllocations = mBufferAllocations;
+        s.bufferReuses = mBufferReuses;
+        if (reset)
+        {
+            mPeakPhysicalBytes = physicalBytesLocked();
+            mBufferAllocations = 0;
+            mBufferReuses = 0;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        s.stagedPages = mStagedPages.load(std::memory_order_relaxed);
+        s.failedPages = mFailedPages.load(std::memory_order_relaxed);
+        s.trackedPages = mPages.size();
+        s.flushPermanentFailures = mFlushPermanentFailures;
+        s.rejectedFailedReads = mRejectedFailedReads;
+        if (reset)
+        {
+            mFlushPermanentFailures = 0;
+            mRejectedFailedReads = 0;
+        }
+    }
+    return s;
+}
+
+void DiskWriteBehindCore::resetCountersForTesting() noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        mPeakPhysicalBytes = physicalBytesLocked();
+        mBufferAllocations = 0;
+        mBufferReuses = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mPageMutex);
+        mFlushPermanentFailures = 0;
+        mRejectedFailedReads = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DiskIoTransfer
+// ---------------------------------------------------------------------------
+
+DiskIoTransfer::~DiskIoTransfer()
+{
+    if (writeBehind != nullptr)
+    {
+        size_t const unconsumed = unconsumedStagingBytes.exchange(0, std::memory_order_acq_rel);
+        if (unconsumed > 0)
+        {
+            writeBehind->unreserveStaging(stagedInstance, unconsumed);
+        }
+    }
+    if (onDestroy)
+    {
+        onDestroy(*this);
+    }
+}
+
+size_t DiskIoTransfer::numTasks() const noexcept
+{
+    return isRead ? reads.size() : writes.size();
+}
+
+void DiskIoTransfer::finish() noexcept
+{
+    if (!ok.load(std::memory_order_acquire))
+    {
+        TLLM_LOG_ERROR(isRead ? "[kvCacheManagerV2Utils] async disk-to-host copy failed.\n"
+                              : "[kvCacheManagerV2Utils] async host-to-disk copy failed.\n");
+    }
+    if (onComplete)
+    {
+        onComplete(*this);
+    }
+    completed.store(true, std::memory_order_release);
+    completed.notify_all();
+}
+
+void DiskIoTransfer::wait() const noexcept
+{
+    while (!completed.load(std::memory_order_acquire))
+    {
+        completed.wait(false, std::memory_order_acquire);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DiskIoPoolCore
+// ---------------------------------------------------------------------------
+
+DiskIoPoolCore::DiskIoPoolCore(ssize_t chunkBytes, DiskWriteBehindCore* writeBehind) noexcept
+    : mChunkBytes(chunkBytes > 0 ? chunkBytes : kDefaultDiskIoChunkBytes)
+    , mWriteBehind(writeBehind)
+{
+    if (mWriteBehind != nullptr)
+    {
+        mWriteBehind->setStateChangeCallback([this]() { onPageStateChanged(); });
+        mWriteBehind->setUrgentReaderCallback([this](int fd, ssize_t pos) { promoteSlot(fd, pos); });
+    }
+}
+
+DiskIoPoolCore::~DiskIoPoolCore()
+{
+    stop();
+    if (mWriteBehind != nullptr)
+    {
+        mWriteBehind->setStateChangeCallback(nullptr);
+        mWriteBehind->setUrgentReaderCallback(nullptr);
+    }
+}
+
+void DiskIoPoolCore::setWriteBehind(DiskWriteBehindCore* writeBehind) noexcept
+{
+    mWriteBehind = writeBehind;
+    if (mWriteBehind != nullptr)
+    {
+        mWriteBehind->setStateChangeCallback([this]() { onPageStateChanged(); });
+        mWriteBehind->setUrgentReaderCallback([this](int fd, ssize_t pos) { promoteSlot(fd, pos); });
+    }
+}
+
+size_t DiskIoPoolCore::normalizeMaxWriters(size_t maxWriters) noexcept
+{
+    return maxWriters == 0 ? kUnlimitedWriters : maxWriters;
+}
+
+size_t DiskIoPoolCore::reportMaxWriters(size_t maxWriters) noexcept
+{
+    return maxWriters == kUnlimitedWriters ? 0 : maxWriters;
+}
+
+size_t DiskIoPoolCore::start(size_t numThreads, size_t maxWriters, bool detach) noexcept
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (mThreads != 0)
+    {
+        return mThreads;
+    }
+    mDetached = detach;
+    mStopping = false;
+    mMaxWriters = normalizeMaxWriters(maxWriters);
+    size_t started = 0;
+    try
+    {
+        if (!detach)
+        {
+            mWorkers.reserve(numThreads);
+        }
+        for (; started < numThreads; ++started)
+        {
+            std::thread worker([this] { runWorker(); });
+            if (detach)
+            {
+                worker.detach();
+            }
+            else
+            {
+                mWorkers.push_back(std::move(worker));
+            }
+        }
+    }
+    catch (std::exception const& e)
+    {
+        TLLM_LOG_WARNING(
+            "[kvCacheManagerV2Utils] started %zu of %zu disk I/O threads: %s", started, numThreads, e.what());
+    }
+    mThreads = started;
+    return started;
+}
+
+void DiskIoPoolCore::stop() noexcept
+{
+    std::vector<std::thread> workers;
+    {
+        std::unique_lock<std::mutex> lock(mMutex);
+        if (mDetached || mWorkers.empty())
+        {
+            return;
+        }
+        mBackgroundDelay = std::chrono::steady_clock::duration{0};
+        mFlushDelay = std::chrono::steady_clock::duration{0};
+        mWriteHoldGeneration += 1;
+        mWriteHoldDeadline = {};
+        mCv.notify_all();
+        mWriteHoldCv.notify_all();
+        mIdleCv.wait(lock, [this] { return mInFlight == 0; });
+        mStopping = true;
+        workers = std::move(mWorkers);
+    }
+    mCv.notify_all();
+    mInlineWriterCv.notify_all();
+    mWriteHoldCv.notify_all();
+    for (auto& worker : workers)
+    {
+        if (worker.joinable())
+        {
+            worker.join();
+        }
+    }
+}
+
+void DiskIoPoolCore::delayBackground(std::chrono::steady_clock::duration delay) noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mBackgroundDelay = delay.count() > 0 ? delay : std::chrono::steady_clock::duration{0};
+    }
+    mCv.notify_all();
+}
+
+void DiskIoPoolCore::delayFlushes(std::chrono::steady_clock::duration delay) noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mFlushDelay = delay.count() > 0 ? delay : std::chrono::steady_clock::duration{0};
+    }
+    mCv.notify_all();
+}
+
+void DiskIoPoolCore::holdWrites(std::chrono::steady_clock::duration duration) noexcept
+{
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        ++mWriteHoldGeneration;
+        mWriteHoldDeadline = duration.count() > 0 ? std::chrono::steady_clock::now() + duration
+                                                  : std::chrono::steady_clock::time_point{};
+    }
+    mWriteHoldCv.notify_all();
+}
+
+size_t DiskIoPoolCore::setMaxWriters(size_t maxWriters) noexcept
+{
+    size_t previous = 0;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        previous = reportMaxWriters(mMaxWriters);
+        mMaxWriters = normalizeMaxWriters(maxWriters);
+    }
+    mCv.notify_all();
+    mInlineWriterCv.notify_all();
+    return previous;
+}
+
+DiskIoWriteCapStats DiskIoPoolCore::writeCapStats(bool reset) noexcept
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    DiskIoWriteCapStats const stats{
+        mThreads,
+        reportMaxWriters(mMaxWriters),
+        mPeakWriters,
+        mReadsPastCappedWrites,
+        mExpiredWriteHolds,
+    };
+    if (reset)
+    {
+        mPeakWriters = mWritersRunning;
+        mReadsPastCappedWrites = 0;
+        mExpiredWriteHolds = 0;
+    }
+    return stats;
+}
+
+void DiskIoPoolCore::waitIdle() noexcept
+{
+    std::unique_lock<std::mutex> lock(mMutex);
+    mIdleCv.wait(lock, [this] { return mInFlight == 0; });
+}
+
+void DiskIoPoolCore::injectQueuePushFailuresForTesting(uint64_t count) noexcept
+{
+    mInjectedQueuePushFailures.store(count, std::memory_order_relaxed);
+}
+
+void DiskIoPoolCore::setFlushRetryPolicyForTesting(
+    uint32_t maxAttempts, std::chrono::steady_clock::duration retryDelay) noexcept
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    mMaxFlushAttempts = std::max<uint32_t>(1, maxAttempts);
+    mFlushRetryDelay = retryDelay.count() >= 0 ? retryDelay : std::chrono::steady_clock::duration{0};
+}
+
+void DiskIoPoolCore::maybeInjectQueueFailure()
+{
+    uint64_t inject = mInjectedQueuePushFailures.load(std::memory_order_relaxed);
+    while (inject > 0)
+    {
+        if (mInjectedQueuePushFailures.compare_exchange_weak(inject, inject - 1, std::memory_order_relaxed))
+        {
+            throw std::bad_alloc();
+        }
+    }
+}
+
+void DiskIoPoolCore::onPageStateChanged() noexcept
+{
+    bool woke = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (!mBlockedReads.empty())
+        {
+            mReads.splice(mReads.begin(), mBlockedReads);
+            woke = true;
+        }
+        if (!mBlockedWrites.empty())
+        {
+            mWrites.splice(mWrites.begin(), mBlockedWrites);
+            woke = true;
+        }
+        if (!mBlockedFlushes.empty())
+        {
+            mFlush.splice(mFlush.begin(), mBlockedFlushes);
+            woke = true;
+        }
+        if (!mBlockedBackground.empty())
+        {
+            mBackground.splice(mBackground.begin(), mBlockedBackground);
+            woke = true;
+        }
+    }
+    if (woke)
+    {
+        mCv.notify_all();
+    }
+}
+
+void DiskIoPoolCore::submit(std::shared_ptr<DiskIoTransfer> const& transfer) noexcept
+{
+    size_t const tasks = transfer->numTasks();
+    if (tasks == 0 || transfer->numBytes <= 0)
+    {
+        transfer->remaining.store(0, std::memory_order_release);
+        transfer->finish();
+        return;
+    }
+
+    if (transfer->staged && !transfer->isRead && mWriteBehind != nullptr)
+    {
+        transfer->completed.store(false, std::memory_order_relaxed);
+        transfer->remaining.store(tasks, std::memory_order_release);
+        for (auto& w : transfer->writes)
+        {
+            assert(w.slot != nullptr);
+            w.writeSeq = mWriteBehind->activateStagedWrite(w.slot);
+        }
+
+        size_t queuedPieces = 0;
+        size_t nextTask = 0;
+        bool enqueueFailed = false;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mInFlight += tasks;
+            auto const queued = std::chrono::steady_clock::now();
+            for (size_t task = 0; task < tasks; ++task)
+            {
+                try
+                {
+                    maybeInjectQueueFailure();
+                    Piece p;
+                    p.kind = QueueKind::kStage;
+                    p.transfer = transfer;
+                    p.task = task;
+                    p.offset = 0;
+                    p.length = transfer->numBytes;
+                    p.queued = queued;
+                    mStage.push_back(std::move(p));
+                    ++queuedPieces;
+                }
+                catch (std::exception const&)
+                {
+                    nextTask = task;
+                    enqueueFailed = true;
+                    break;
+                }
+            }
+        }
+        if (queuedPieces > 0)
+        {
+            mCv.notify_all();
+        }
+        if (!enqueueFailed)
+        {
+            return;
+        }
+        for (size_t task = nextTask; task < tasks; ++task)
+        {
+            runStageTaskInline(transfer, task);
+        }
+        return;
+    }
+
+    ssize_t const chunk = mChunkBytes;
+    size_t const piecesPerTask = static_cast<size_t>((transfer->numBytes + chunk - 1) / chunk);
+    size_t const numPieces = tasks * piecesPerTask;
+    transfer->completed.store(false, std::memory_order_relaxed);
+    transfer->remaining.store(numPieces, std::memory_order_release);
+
+    if (transfer->isRead)
+    {
+        for (auto& r : transfer->reads)
+        {
+            if (r.pin != nullptr)
+            {
+                r.pin->singlePiece = (piecesPerTask == 1);
+                r.pin->remainingPieces = piecesPerTask;
+            }
+        }
+    }
+    else if (mWriteBehind != nullptr)
+    {
+        transfer->submitOrder = mWriteBehind->nextOrderSeq();
+        for (auto& w : transfer->writes)
+        {
+            if (w.slot != nullptr)
+            {
+                w.writeSeq = mWriteBehind->activateDirectWrite(w.slot, piecesPerTask);
+            }
+        }
+    }
+
+    size_t queuedPieces = 0;
+    size_t nextTask = 0;
+    ssize_t nextOffset = 0;
+    bool enqueueFailed = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        bool urgentBackground = false;
+        if (!transfer->isRead && transfer->isBackground && !transfer->promoted)
+        {
+            for (auto const& w : transfer->writes)
+            {
+                if (w.slot != nullptr && w.slot->urgentReaders.load(std::memory_order_acquire) > 0)
+                {
+                    urgentBackground = true;
+                    break;
+                }
+            }
+        }
+        mInFlight += numPieces;
+        QueueKind const kind = transfer->isRead
+            ? QueueKind::kRead
+            : (transfer->isBackground && !transfer->promoted && !urgentBackground ? QueueKind::kBackground
+                                                                                  : QueueKind::kWrite);
+        auto& queue = queueForKindLocked(kind);
+        auto const queued = std::chrono::steady_clock::now();
+        for (size_t task = 0; task < tasks && !enqueueFailed; ++task)
+        {
+            for (ssize_t offset = 0; offset < transfer->numBytes; offset += chunk)
+            {
+                try
+                {
+                    maybeInjectQueueFailure();
+                    Piece p;
+                    p.kind = kind;
+                    p.transfer = transfer;
+                    p.task = task;
+                    p.offset = offset;
+                    p.length = std::min(chunk, transfer->numBytes - offset);
+                    p.queued = queued;
+                    queue.push_back(std::move(p));
+                    ++queuedPieces;
+                }
+                catch (std::exception const&)
+                {
+                    nextTask = task;
+                    nextOffset = offset;
+                    enqueueFailed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (queuedPieces > 0)
+    {
+        mCv.notify_all();
+    }
+
+    if (!enqueueFailed)
+    {
+        return;
+    }
+
+    for (size_t task = nextTask; task < tasks; ++task)
+    {
+        ssize_t const startOffset = (task == nextTask) ? nextOffset : 0;
+        for (ssize_t offset = startOffset; offset < transfer->numBytes; offset += chunk)
+        {
+            ssize_t const length = std::min(chunk, transfer->numBytes - offset);
+            if (transfer->isRead)
+            {
+                runReadInline(transfer, task, offset, length);
+            }
+            else
+            {
+                runDirectWriteInline(transfer, task, offset, length);
+            }
+        }
+    }
+}
+
+void DiskIoPoolCore::promote(std::shared_ptr<DiskIoTransfer> const& transfer) noexcept
+{
+    bool moved = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (transfer->promoted)
+        {
+            return;
+        }
+        transfer->promoted = true;
+        auto promoteFrom = [&](std::list<Piece>& src, std::list<Piece>& dst)
+        {
+            for (auto it = src.begin(); it != src.end();)
+            {
+                if (it->transfer != transfer)
+                {
+                    ++it;
+                    continue;
+                }
+                auto current = it++;
+                current->kind = QueueKind::kWrite;
+                dst.splice(dst.end(), src, current);
+                moved = true;
+            }
+        };
+        promoteFrom(mBackground, mWrites);
+        promoteFrom(mBlockedBackground, mBlockedWrites);
+    }
+    if (moved)
+    {
+        mCv.notify_all();
+    }
+}
+
+void DiskIoPoolCore::promoteSlot(int fd, ssize_t pos) noexcept
+{
+    bool moved = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto promoteFrom = [&](std::list<Piece>& src, std::list<Piece>& dst)
+        {
+            for (auto it = src.begin(); it != src.end();)
+            {
+                auto const& w = it->transfer->writes[it->task];
+                if (w.fd != fd || w.pos != pos)
+                {
+                    ++it;
+                    continue;
+                }
+                auto current = it++;
+                current->kind = QueueKind::kWrite;
+                dst.splice(dst.end(), src, current);
+                moved = true;
+            }
+        };
+        promoteFrom(mBackground, mWrites);
+        promoteFrom(mBlockedBackground, mBlockedWrites);
+    }
+    if (moved)
+    {
+        mCv.notify_all();
+    }
+}
+
+void DiskIoPoolCore::purgeRetiredFlushes() noexcept
+{
+    std::list<Piece> discarded;
+    bool notifyIdle = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        auto prune = [&](std::list<Piece>& queue)
+        {
+            for (auto it = queue.begin(); it != queue.end();)
+            {
+                if (it->flushSlot != nullptr
+                    && (it->flushSlot->retiring.load(std::memory_order_acquire)
+                        || it->flushSlot->erased.load(std::memory_order_acquire)))
+                {
+                    auto cur = it++;
+                    discarded.splice(discarded.end(), queue, cur);
+                    assert(mInFlight > 0);
+                    --mInFlight;
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        };
+        prune(mFlush);
+        prune(mBlockedFlushes);
+        if (!discarded.empty() && mInFlight == 0)
+        {
+            notifyIdle = true;
+        }
+    }
+    // Release StagedDiskPage buffers outside mMutex so buffer/quota locks are never nested with mMutex.
+    discarded.clear();
+    if (notifyIdle)
+    {
+        mIdleCv.notify_all();
+    }
+}
+
+bool DiskIoPoolCore::canStartWriteLocked() const noexcept
+{
+    return mWritersRunning < mMaxWriters;
+}
+
+bool DiskIoPoolCore::backgroundReadyLocked(std::chrono::steady_clock::time_point now) const noexcept
+{
+    return !mBackground.empty() && now - mBackground.front().queued >= mBackgroundDelay;
+}
+
+std::list<DiskIoPoolCore::Piece>::const_iterator DiskIoPoolCore::firstReadyFlushLocked(
+    std::chrono::steady_clock::time_point now) const noexcept
+{
+    for (auto it = mFlush.cbegin(); it != mFlush.cend(); ++it)
+    {
+        auto const delay = std::max(mFlushDelay, it->minDelay);
+        if (now - it->queued >= delay)
+        {
+            return it;
+        }
+    }
+    return mFlush.cend();
+}
+
+std::chrono::steady_clock::time_point DiskIoPoolCore::earliestFlushReadyAtLocked() const noexcept
+{
+    auto earliest = std::chrono::steady_clock::time_point::max();
+    for (auto const& piece : mFlush)
+    {
+        auto const readyAt = piece.queued + std::max(mFlushDelay, piece.minDelay);
+        if (readyAt < earliest)
+        {
+            earliest = readyAt;
+        }
+    }
+    return earliest;
+}
+
+bool DiskIoPoolCore::flushReadyLocked(std::chrono::steady_clock::time_point now) const noexcept
+{
+    return firstReadyFlushLocked(now) != mFlush.end();
+}
+
+bool DiskIoPoolCore::hasWriteReadyLocked(std::chrono::steady_clock::time_point now) const noexcept
+{
+    return !mWrites.empty() || flushReadyLocked(now) || backgroundReadyLocked(now);
+}
+
+bool DiskIoPoolCore::hasWorkLocked(std::chrono::steady_clock::time_point now) const noexcept
+{
+    return !mStage.empty() || !mReads.empty() || (canStartWriteLocked() && hasWriteReadyLocked(now));
+}
+
+std::list<DiskIoPoolCore::Piece>& DiskIoPoolCore::queueForKindLocked(QueueKind kind) noexcept
+{
+    switch (kind)
+    {
+    case QueueKind::kStage: return mStage;
+    case QueueKind::kRead: return mReads;
+    case QueueKind::kWrite: return mWrites;
+    case QueueKind::kFlush: return mFlush;
+    case QueueKind::kBackground: return mBackground;
+    }
+    return mReads;
+}
+
+std::list<DiskIoPoolCore::Piece>& DiskIoPoolCore::blockedQueueForKindLocked(QueueKind kind) noexcept
+{
+    switch (kind)
+    {
+    case QueueKind::kRead: return mBlockedReads;
+    case QueueKind::kWrite: return mBlockedWrites;
+    case QueueKind::kFlush: return mBlockedFlushes;
+    case QueueKind::kBackground: return mBlockedBackground;
+    case QueueKind::kStage: break;
+    }
+    return mBlockedReads;
+}
+
+void DiskIoPoolCore::popNextPieceLocked(
+    std::chrono::steady_clock::time_point now, std::list<Piece>& dst, bool& isWrite) noexcept
+{
+    if (!mStage.empty())
+    {
+        isWrite = false;
+        dst.splice(dst.end(), mStage, mStage.begin());
+        return;
+    }
+
+    bool const readsWaiting = !mReads.empty();
+    bool const writeAllowed = canStartWriteLocked();
+    auto const readyFlush = writeAllowed ? firstReadyFlushLocked(now) : mFlush.end();
+    bool const flushReady = readyFlush != mFlush.end();
+
+    if (writeAllowed && (!readsWaiting || !mServedAgedPiece))
+    {
+        bool const writeOverdue = !mWrites.empty() && now - mWrites.front().queued >= kRequiredWriteMaxWait;
+        bool const flushOverdue = flushReady && now - readyFlush->queued >= kRequiredWriteMaxWait;
+        if (writeOverdue || flushOverdue)
+        {
+            mServedAgedPiece = readsWaiting;
+            isWrite = true;
+            if (writeOverdue && (!flushOverdue || mWrites.front().queued <= readyFlush->queued))
+            {
+                dst.splice(dst.end(), mWrites, mWrites.begin());
+            }
+            else
+            {
+                dst.splice(dst.end(), mFlush, readyFlush);
+            }
+            return;
+        }
+        if (backgroundReadyLocked(now) && now - mBackground.front().queued >= kBackgroundWriteMaxWait)
+        {
+            mServedAgedPiece = readsWaiting;
+            isWrite = true;
+            dst.splice(dst.end(), mBackground, mBackground.begin());
+            return;
+        }
+    }
+    mServedAgedPiece = false;
+    if (readsWaiting)
+    {
+        if (!writeAllowed && hasWriteReadyLocked(now))
+        {
+            ++mReadsPastCappedWrites;
+        }
+        isWrite = false;
+        dst.splice(dst.end(), mReads, mReads.begin());
+        return;
+    }
+    isWrite = true;
+    if (!mWrites.empty() || flushReady)
+    {
+        if (!mWrites.empty() && (!flushReady || mWrites.front().queued <= readyFlush->queued))
+        {
+            dst.splice(dst.end(), mWrites, mWrites.begin());
+        }
+        else
+        {
+            dst.splice(dst.end(), mFlush, readyFlush);
+        }
+        return;
+    }
+    dst.splice(dst.end(), mBackground, mBackground.begin());
+}
+
+void DiskIoPoolCore::waitWriteHold() noexcept
+{
+    std::unique_lock<std::mutex> lock(mMutex);
+    auto const now = std::chrono::steady_clock::now();
+    if (mWriteHoldDeadline <= now)
+    {
+        return;
+    }
+    uint64_t const generation = mWriteHoldGeneration;
+    auto const deadline = mWriteHoldDeadline;
+    bool const released = mWriteHoldCv.wait_until(
+        lock, deadline, [this, generation] { return mStopping || mWriteHoldGeneration != generation; });
+    if (!released && !mStopping && mWriteHoldGeneration == generation)
+    {
+        ++mExpiredWriteHolds;
+    }
+}
+
+void DiskIoPoolCore::acquireInlineWriter() noexcept
+{
+    std::unique_lock<std::mutex> lock(mMutex);
+    ++mInlineWriterWaiters;
+    mInlineWriterCv.wait(lock, [this] { return mWritersRunning < mMaxWriters; });
+    --mInlineWriterWaiters;
+    ++mWritersRunning;
+    mPeakWriters = std::max(mPeakWriters, mWritersRunning);
+}
+
+void DiskIoPoolCore::releaseInlineWriter() noexcept
+{
+    bool wakeInline = false;
+    bool wakeWorker = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        --mWritersRunning;
+        if (mWritersRunning < mMaxWriters)
+        {
+            wakeInline = mInlineWriterWaiters > 0;
+            wakeWorker = !mWrites.empty() || !mFlush.empty() || !mBackground.empty();
+        }
+    }
+    if (wakeInline)
+    {
+        mInlineWriterCv.notify_one();
+    }
+    if (wakeWorker)
+    {
+        mCv.notify_one();
+    }
+}
+
+void DiskIoPoolCore::parkBlockedPiece(std::list<Piece>& node, bool isWrite, uint64_t observedEpoch) noexcept
+{
+    bool wakeInline = false;
+    bool wakeWorker = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (isWrite)
+        {
+            --mWritersRunning;
+            if (mWritersRunning < mMaxWriters)
+            {
+                wakeInline = mInlineWriterWaiters > 0;
+                wakeWorker = !mWrites.empty() || !mFlush.empty() || !mBackground.empty();
+            }
+        }
+        QueueKind const kind = node.front().kind;
+        if (mWriteBehind != nullptr && mWriteBehind->stateEpoch() != observedEpoch)
+        {
+            auto& ready = queueForKindLocked(kind);
+            ready.splice(ready.begin(), node);
+            wakeWorker = true;
+        }
+        else
+        {
+            auto& blocked = blockedQueueForKindLocked(kind);
+            blocked.splice(blocked.end(), node);
+        }
+    }
+    if (wakeInline)
+    {
+        mInlineWriterCv.notify_one();
+    }
+    if (wakeWorker)
+    {
+        mCv.notify_all();
+    }
+}
+
+void DiskIoPoolCore::requeueFlushRetry(std::list<Piece>& node) noexcept
+{
+    bool wakeInline = false;
+    bool wakeWorker = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        --mWritersRunning;
+        auto& piece = node.front();
+        piece.queued = std::chrono::steady_clock::now();
+        piece.minDelay = mFlushRetryDelay;
+        mFlush.splice(mFlush.end(), node);
+        if (mWritersRunning < mMaxWriters)
+        {
+            wakeInline = mInlineWriterWaiters > 0;
+            wakeWorker = true;
+        }
+    }
+    if (wakeInline)
+    {
+        mInlineWriterCv.notify_one();
+    }
+    if (wakeWorker)
+    {
+        mCv.notify_all();
+    }
+}
+
+void DiskIoPoolCore::finishPiece(std::shared_ptr<DiskIoTransfer>& transfer, bool isWrite, bool releaseTransfer) noexcept
+{
+    if (transfer->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+    {
+        if (mWriteBehind != nullptr && !transfer->isRead)
+        {
+            if (transfer->hasPinnedUntrackedFailure.load(std::memory_order_acquire))
+            {
+                for (auto& w : transfer->writes)
+                {
+                    if (w.failurePin.slot != nullptr || w.failurePin.emergency)
+                    {
+                        mWriteBehind->endUntrackedWriteFailure(w.fd, w.fileGeneration, w.pos, w.failurePin);
+                    }
+                }
+            }
+            if (transfer->ok.load(std::memory_order_acquire) && mWriteBehind->hasFailureState()
+                && transfer->submitOrder != 0)
+            {
+                uint64_t const startOrder = transfer->untrackedStartedBeforeFailure.load(std::memory_order_acquire)
+                    ? 0
+                    : transfer->firstUntrackedStartOrder.load(std::memory_order_acquire);
+                for (auto const& w : transfer->writes)
+                {
+                    if (w.slot == nullptr)
+                    {
+                        mWriteBehind->clearUntrackedWriteFailure(
+                            w.fd, w.fileGeneration, w.pos, transfer->submitOrder, startOrder);
+                    }
+                }
+            }
+        }
+        transfer->finish();
+    }
+    if (releaseTransfer)
+    {
+        transfer.reset();
+    }
+    finishFlushPiece(isWrite);
+}
+
+void DiskIoPoolCore::finishFlushPiece(bool isWrite) noexcept
+{
+    bool notifyIdle = false;
+    bool wakeInline = false;
+    bool wakeWorker = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        if (isWrite)
+        {
+            --mWritersRunning;
+            if (mWritersRunning < mMaxWriters)
+            {
+                wakeInline = mInlineWriterWaiters > 0;
+                wakeWorker = !mWrites.empty() || !mFlush.empty() || !mBackground.empty();
+            }
+        }
+        if (--mInFlight == 0)
+        {
+            notifyIdle = true;
+        }
+    }
+    if (wakeInline)
+    {
+        mInlineWriterCv.notify_one();
+    }
+    if (wakeWorker)
+    {
+        mCv.notify_one();
+    }
+    if (notifyIdle)
+    {
+        mIdleCv.notify_all();
+    }
+}
+
+void DiskIoPoolCore::runFlushInline(
+    std::shared_ptr<DiskPageSlotState> const& slot, uint64_t seq, std::shared_ptr<StagedDiskPage> const& page) noexcept
+{
+    uint32_t maxAttempts = kDefaultMaxFlushAttempts;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        maxAttempts = mMaxFlushAttempts;
+    }
+    for (uint32_t attempt = 1; attempt <= maxAttempts; ++attempt)
+    {
+        for (;;)
+        {
+            mWriteBehind->waitSlotWritable(slot, seq);
+            acquireInlineWriter();
+            uint64_t observedEpoch = 0;
+            DiskPageOpStatus const status = mWriteBehind->tryBeginFlush(slot, seq, page.get(), observedEpoch);
+            if (status == DiskPageOpStatus::kSuperseded)
+            {
+                releaseInlineWriter();
+                return;
+            }
+            if (status == DiskPageOpStatus::kStart)
+            {
+                break;
+            }
+            releaseInlineWriter();
+        }
+        waitWriteHold();
+        mWriteBehind->invokePhysicalWriteHook(slot->key.fd, slot->key.pos, seq, /*isFlush=*/true);
+        bool const ok = !takeInjectedDiskWriteFailure()
+            && diskWriteAll(slot->key.fd, slot->key.pos, page->data(), static_cast<ssize_t>(page->size()));
+        releaseInlineWriter();
+        bool const finalAttempt = (attempt == maxAttempts);
+        mWriteBehind->endFlush(slot, seq, page.get(), ok, /*permanentFailure=*/!ok && finalAttempt);
+        if (ok || finalAttempt)
+        {
+            if (!ok)
+            {
+                TLLM_LOG_ERROR(
+                    "[kvCacheManagerV2Utils] inline write-behind flush failed after %u attempt(s); keeping staged "
+                    "copy readable\n",
+                    attempt);
+            }
+            return;
+        }
+    }
+}
+
+void DiskIoPoolCore::runStageTaskWorker(std::list<Piece>& node) noexcept
+{
+    auto transfer = node.front().transfer;
+    size_t const task = node.front().task;
+    auto const& w = transfer->writes[task];
+    size_t const bytes = static_cast<size_t>(transfer->numBytes);
+    std::unique_ptr<std::byte[]> buf;
+    try
+    {
+        buf = mWriteBehind->takeBuffer(bytes);
+    }
+    catch (std::exception const&)
+    {
+        buf.reset();
+    }
+
+    if (buf != nullptr)
+    {
+        std::shared_ptr<StagedDiskPage> page;
+        try
+        {
+            // Transfer logical ownership from transfer to StagedDiskPage only once StagedDiskPage is constructed.
+            page = std::make_shared<StagedDiskPage>(*mWriteBehind, transfer->stagedInstance, std::move(buf), bytes);
+        }
+        catch (std::exception const&)
+        {
+            if (buf != nullptr)
+            {
+                mWriteBehind->returnPhysicalBuffer(std::move(buf), bytes);
+            }
+            page.reset();
+        }
+        if (page != nullptr)
+        {
+            transfer->unconsumedStagingBytes.fetch_sub(bytes, std::memory_order_acq_rel);
+            std::memcpy(page->data(), w.src, bytes);
+            bool const published = mWriteBehind->publishStagedPage(w.slot, w.writeSeq, page);
+            if (published)
+            {
+                // Complete the staging transfer while this worker still holds mInFlight, then repurpose the existing
+                // list node into kFlush via noexcept splice (zero allocation, never blocks a pool worker).
+                if (transfer->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                {
+                    transfer->finish();
+                }
+                auto& p = node.front();
+                p.kind = QueueKind::kFlush;
+                p.flushSlot = w.slot;
+                p.flushPage = std::move(page);
+                p.flushSeq = w.writeSeq;
+                p.flushAttempt = 0;
+                p.task = 0;
+                p.offset = 0;
+                p.length = 0;
+                p.queued = std::chrono::steady_clock::now();
+                p.minDelay = std::chrono::steady_clock::duration{0};
+                p.transfer.reset();
+                transfer.reset();
+                {
+                    std::lock_guard<std::mutex> lock(mMutex);
+                    mFlush.splice(mFlush.end(), node);
+                }
+                mCv.notify_one();
+                return;
+            }
+            page.reset();
+            node.clear();
+            finishPiece(transfer, /*isWrite=*/false, /*releaseTransfer=*/true);
+            return;
+        }
+    }
+
+    // Staging buffer unavailable: release this task's single logical reservation and fall back to a direct write.
+    transfer->unconsumedStagingBytes.fetch_sub(bytes, std::memory_order_acq_rel);
+    mWriteBehind->unreserveStaging(transfer->stagedInstance, bytes);
+
+    bool const active = mWriteBehind->fallbackStagedToDirect(w.slot, w.writeSeq, /*piecesPerTask=*/1);
+    if (!active)
+    {
+        node.clear();
+        finishPiece(transfer, /*isWrite=*/false, /*releaseTransfer=*/true);
+        return;
+    }
+
+    // Repurpose the existing list node into kWrite via noexcept splice (reuses mInFlight and transfer->remaining).
+    auto& p = node.front();
+    p.kind = QueueKind::kWrite;
+    p.offset = 0;
+    p.length = transfer->numBytes;
+    p.queued = std::chrono::steady_clock::now();
+    p.minDelay = std::chrono::steady_clock::duration{0};
+    transfer.reset();
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mWrites.splice(mWrites.end(), node);
+    }
+    mCv.notify_one();
+}
+
+void DiskIoPoolCore::runStageTaskInline(std::shared_ptr<DiskIoTransfer> const& transfer, size_t task) noexcept
+{
+    auto const& w = transfer->writes[task];
+    size_t const bytes = static_cast<size_t>(transfer->numBytes);
+    std::unique_ptr<std::byte[]> buf;
+    try
+    {
+        buf = mWriteBehind->takeBuffer(bytes);
+    }
+    catch (std::exception const&)
+    {
+        buf.reset();
+    }
+
+    if (buf != nullptr)
+    {
+        std::shared_ptr<StagedDiskPage> page;
+        try
+        {
+            // Transfer logical ownership from transfer to StagedDiskPage only once StagedDiskPage is constructed.
+            page = std::make_shared<StagedDiskPage>(*mWriteBehind, transfer->stagedInstance, std::move(buf), bytes);
+        }
+        catch (std::exception const&)
+        {
+            // If make_shared threw before constructing StagedDiskPage, return only the physical buffer here;
+            // the unified fallback block below releases the single logical reservation for this task.
+            if (buf != nullptr)
+            {
+                mWriteBehind->returnPhysicalBuffer(std::move(buf), bytes);
+            }
+            page.reset();
+        }
+        if (page != nullptr)
+        {
+            transfer->unconsumedStagingBytes.fetch_sub(bytes, std::memory_order_acq_rel);
+            std::memcpy(page->data(), w.src, bytes);
+            bool const published = mWriteBehind->publishStagedPage(w.slot, w.writeSeq, page);
+            if (published)
+            {
+                bool flushQueued = false;
+                {
+                    std::lock_guard<std::mutex> lock(mMutex);
+                    try
+                    {
+                        maybeInjectQueueFailure();
+                        Piece fp;
+                        fp.kind = QueueKind::kFlush;
+                        fp.queued = std::chrono::steady_clock::now();
+                        fp.flushSlot = w.slot;
+                        fp.flushPage = page;
+                        fp.flushSeq = w.writeSeq;
+                        fp.flushAttempt = 0;
+                        mFlush.push_back(std::move(fp));
+                        ++mInFlight;
+                        flushQueued = true;
+                    }
+                    catch (std::exception const&)
+                    {
+                        flushQueued = false;
+                    }
+                }
+                if (flushQueued)
+                {
+                    mCv.notify_one();
+                }
+                else
+                {
+                    // Runs on the caller thread (not a pool worker), so pool workers remain free to drain reads.
+                    // Keep the published staged copy alive while attempting an inline flush so a double failure
+                    // (flush queue OOM + pwrite error) never drops the valid new copy or exposes stale disk bytes.
+                    runFlushInline(w.slot, w.writeSeq, page);
+                }
+            }
+            page.reset();
+            auto ref = transfer;
+            finishPiece(ref, /*isWrite=*/false, /*releaseTransfer=*/false);
+            return;
+        }
+    }
+
+    // Staging buffer unavailable: release this task's single logical reservation and fall back to a direct write.
+    transfer->unconsumedStagingBytes.fetch_sub(bytes, std::memory_order_acq_rel);
+    mWriteBehind->unreserveStaging(transfer->stagedInstance, bytes);
+
+    bool const active = mWriteBehind->fallbackStagedToDirect(w.slot, w.writeSeq, /*piecesPerTask=*/1);
+    if (!active)
+    {
+        auto ref = transfer;
+        finishPiece(ref, /*isWrite=*/false, /*releaseTransfer=*/false);
+        return;
+    }
+
+    bool queuedDirect = false;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        try
+        {
+            maybeInjectQueueFailure();
+            Piece dp;
+            dp.kind = QueueKind::kWrite;
+            dp.transfer = transfer;
+            dp.task = task;
+            dp.offset = 0;
+            dp.length = transfer->numBytes;
+            dp.queued = std::chrono::steady_clock::now();
+            mWrites.push_back(std::move(dp));
+            // Reuse this stage piece's mInFlight slot and transfer->remaining count for the direct write piece.
+            queuedDirect = true;
+        }
+        catch (std::exception const&)
+        {
+            queuedDirect = false;
+        }
+    }
+    if (queuedDirect)
+    {
+        mCv.notify_one();
+        return;
+    }
+
+    // Both staging and direct queue enqueue failed on caller thread: run direct write inline while honoring writer
+    // cap and slot serialization; on failure, endDirectWritePiece marks the slot kFailed with zero allocation.
+    runDirectWriteInline(transfer, task, 0, transfer->numBytes);
+}
+
+void DiskIoPoolCore::runDirectWriteInline(
+    std::shared_ptr<DiskIoTransfer> const& transfer, size_t task, ssize_t offset, ssize_t length) noexcept
+{
+    auto const& w = transfer->writes[task];
+    bool pieceOk = false;
+    if (mWriteBehind != nullptr && w.slot != nullptr)
+    {
+        if (!transfer->ok.load(std::memory_order_acquire))
+        {
+            mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/false, /*ranPhysical=*/false);
+            auto ref = transfer;
+            finishPiece(ref, /*isWrite=*/false, /*releaseTransfer=*/false);
+            return;
+        }
+        for (;;)
+        {
+            mWriteBehind->waitSlotWritable(w.slot, w.writeSeq);
+            acquireInlineWriter();
+            uint64_t observedEpoch = 0;
+            DiskPageOpStatus const status = mWriteBehind->tryBeginDirectWritePiece(w.slot, w.writeSeq, observedEpoch);
+            if (status == DiskPageOpStatus::kSuperseded)
+            {
+                releaseInlineWriter();
+                mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/true, /*ranPhysical=*/false);
+                auto ref = transfer;
+                finishPiece(ref, /*isWrite=*/false, /*releaseTransfer=*/false);
+                return;
+            }
+            if (status == DiskPageOpStatus::kStart)
+            {
+                break;
+            }
+            releaseInlineWriter();
+        }
+        waitWriteHold();
+        mWriteBehind->invokePhysicalWriteHook(w.fd, w.pos, w.writeSeq, /*isFlush=*/false);
+        pieceOk = !takeInjectedDiskWriteFailure()
+            && diskWriteAll(w.fd, w.pos + offset, static_cast<std::byte const*>(w.src) + offset, length);
+        mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, pieceOk, /*ranPhysical=*/true);
+        if (!pieceOk)
+        {
+            transfer->ok.store(false, std::memory_order_release);
+        }
+        auto ref = transfer;
+        finishPiece(ref, /*isWrite=*/true, /*releaseTransfer=*/false);
+        return;
+    }
+
+    acquireInlineWriter();
+    waitWriteHold();
+    if (transfer->ok.load(std::memory_order_acquire))
+    {
+        if (mWriteBehind != nullptr)
+        {
+            if (!mWriteBehind->hasFailureState())
+            {
+                transfer->untrackedStartedBeforeFailure.store(true, std::memory_order_release);
+            }
+            else
+            {
+                uint64_t const startSeq = mWriteBehind->nextOrderSeq();
+                uint64_t cur = transfer->firstUntrackedStartOrder.load(std::memory_order_acquire);
+                while (cur == 0 || startSeq < cur)
+                {
+                    if (transfer->firstUntrackedStartOrder.compare_exchange_weak(
+                            cur, startSeq, std::memory_order_acq_rel, std::memory_order_acquire))
+                    {
+                        break;
+                    }
+                }
+            }
+            mWriteBehind->invokePhysicalWriteHook(w.fd, w.pos + offset, transfer->submitOrder, /*isFlush=*/false);
+        }
+        pieceOk = !takeInjectedDiskWriteFailure()
+            && diskWriteAll(w.fd, w.pos + offset, static_cast<std::byte const*>(w.src) + offset, length);
+    }
+    if (!pieceOk)
+    {
+        transfer->ok.store(false, std::memory_order_release);
+        if (mWriteBehind != nullptr)
+        {
+            auto& mutableW = transfer->writes[task];
+            bool firstFailure = false;
+            {
+                std::lock_guard<std::mutex> lock(transfer->untrackedFailMutex);
+                if (!mutableW.untrackedFailurePinned)
+                {
+                    mutableW.untrackedFailurePinned = true;
+                    firstFailure = true;
+                    transfer->hasPinnedUntrackedFailure.store(true, std::memory_order_release);
+                }
+            }
+            mWriteBehind->recordUntrackedWriteFailure(w.fd, w.fileGeneration, w.pos, transfer->submitOrder,
+                firstFailure ? &mutableW.failurePin : nullptr, /*isRepeatPiece=*/!firstFailure);
+        }
+    }
+    auto ref = transfer;
+    finishPiece(ref, /*isWrite=*/true, /*releaseTransfer=*/false);
+}
+
+void DiskIoPoolCore::runReadInline(
+    std::shared_ptr<DiskIoTransfer> const& transfer, size_t task, ssize_t offset, ssize_t length) noexcept
+{
+    auto const& r = transfer->reads[task];
+    bool pieceOk = false;
+    if (mWriteBehind != nullptr && r.pin != nullptr)
+    {
+        if (transfer->ok.load(std::memory_order_acquire))
+        {
+            std::shared_ptr<StagedDiskPage> staged;
+            DiskReadBeginStatus status = DiskReadBeginStatus::kReadFromDisk;
+            for (;;)
+            {
+                uint64_t observedEpoch = 0;
+                status = mWriteBehind->tryBeginReadTask(r.fd, r.pos, *r.pin, staged, observedEpoch, r.fileGeneration);
+                if (status != DiskReadBeginStatus::kWaitOlder)
+                {
+                    break;
+                }
+                mWriteBehind->waitSlotReadable(r.fd, r.pos);
+            }
+            if (status == DiskReadBeginStatus::kServeFromStaged)
+            {
+                std::memcpy(
+                    static_cast<std::byte*>(r.dst) + offset, staged->data() + offset, static_cast<size_t>(length));
+                staged.reset();
+                pieceOk = true;
+            }
+            else if (status == DiskReadBeginStatus::kReadFromDisk)
+            {
+                pieceOk = diskReadAll(r.fd, r.pos + offset, static_cast<std::byte*>(r.dst) + offset, length);
+            }
+            else
+            {
+                pieceOk = false;
+            }
+        }
+        mWriteBehind->endReadTaskPiece(*r.pin);
+    }
+    else if (transfer->ok.load(std::memory_order_acquire))
+    {
+        if (mWriteBehind != nullptr && !mWriteBehind->checkUntrackedReadAllowed(r.fd, r.pos, r.fileGeneration))
+        {
+            pieceOk = false;
+        }
+        else
+        {
+            pieceOk = diskReadAll(r.fd, r.pos + offset, static_cast<std::byte*>(r.dst) + offset, length);
+        }
+    }
+
+    if (!pieceOk)
+    {
+        transfer->ok.store(false, std::memory_order_release);
+    }
+    auto ref = transfer;
+    finishPiece(ref, /*isWrite=*/false, /*releaseTransfer=*/false);
+}
+
+bool DiskIoPoolCore::executeReadPieceWorker(std::list<Piece>& node) noexcept
+{
+    auto& piece = node.front();
+    auto const& r = piece.transfer->reads[piece.task];
+    if (!piece.transfer->ok.load(std::memory_order_acquire))
+    {
+        if (mWriteBehind != nullptr && r.pin != nullptr)
+        {
+            mWriteBehind->endReadTaskPiece(*r.pin);
+        }
+        return true;
+    }
+
+    bool pieceOk = false;
+    if (mWriteBehind != nullptr && r.pin != nullptr)
+    {
+        std::shared_ptr<StagedDiskPage> staged;
+        uint64_t observedEpoch = 0;
+        DiskReadBeginStatus const status
+            = mWriteBehind->tryBeginReadTask(r.fd, r.pos, *r.pin, staged, observedEpoch, r.fileGeneration);
+        if (status == DiskReadBeginStatus::kWaitOlder)
+        {
+            parkBlockedPiece(node, /*isWrite=*/false, observedEpoch);
+            return false;
+        }
+        if (status == DiskReadBeginStatus::kServeFromStaged)
+        {
+            std::memcpy(static_cast<std::byte*>(r.dst) + piece.offset, staged->data() + piece.offset,
+                static_cast<size_t>(piece.length));
+            staged.reset();
+            pieceOk = true;
+        }
+        else if (status == DiskReadBeginStatus::kReadFromDisk)
+        {
+            pieceOk
+                = diskReadAll(r.fd, r.pos + piece.offset, static_cast<std::byte*>(r.dst) + piece.offset, piece.length);
+        }
+        else
+        {
+            pieceOk = false;
+        }
+        mWriteBehind->endReadTaskPiece(*r.pin);
+    }
+    else
+    {
+        if (mWriteBehind != nullptr && !mWriteBehind->checkUntrackedReadAllowed(r.fd, r.pos, r.fileGeneration))
+        {
+            pieceOk = false;
+        }
+        else
+        {
+            pieceOk
+                = diskReadAll(r.fd, r.pos + piece.offset, static_cast<std::byte*>(r.dst) + piece.offset, piece.length);
+        }
+    }
+
+    if (!pieceOk)
+    {
+        piece.transfer->ok.store(false, std::memory_order_release);
+    }
+    return true;
+}
+
+bool DiskIoPoolCore::executeDirectWritePieceWorker(std::list<Piece>& node) noexcept
+{
+    auto& piece = node.front();
+    auto const& w = piece.transfer->writes[piece.task];
+
+    if (mWriteBehind != nullptr && w.slot != nullptr)
+    {
+        if (!piece.transfer->ok.load(std::memory_order_acquire))
+        {
+            mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/false, /*ranPhysical=*/false);
+            return true;
+        }
+        uint64_t observedEpoch = 0;
+        DiskPageOpStatus const status = mWriteBehind->tryBeginDirectWritePiece(w.slot, w.writeSeq, observedEpoch);
+        if (status == DiskPageOpStatus::kWaitOlder)
+        {
+            parkBlockedPiece(node, /*isWrite=*/true, observedEpoch);
+            return false;
+        }
+        if (status == DiskPageOpStatus::kSuperseded)
+        {
+            mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, /*pieceOk=*/true, /*ranPhysical=*/false);
+            return true;
+        }
+        waitWriteHold();
+        mWriteBehind->invokePhysicalWriteHook(w.fd, w.pos, w.writeSeq, /*isFlush=*/false);
+        bool const pieceOk = !takeInjectedDiskWriteFailure()
+            && diskWriteAll(
+                w.fd, w.pos + piece.offset, static_cast<std::byte const*>(w.src) + piece.offset, piece.length);
+        mWriteBehind->endDirectWritePiece(w.slot, w.writeSeq, pieceOk, /*ranPhysical=*/true);
+        if (!pieceOk)
+        {
+            piece.transfer->ok.store(false, std::memory_order_release);
+        }
+        return true;
+    }
+
+    waitWriteHold();
+    bool pieceOk = false;
+    if (piece.transfer->ok.load(std::memory_order_acquire))
+    {
+        if (mWriteBehind != nullptr)
+        {
+            if (!mWriteBehind->hasFailureState())
+            {
+                piece.transfer->untrackedStartedBeforeFailure.store(true, std::memory_order_release);
+            }
+            else
+            {
+                uint64_t const startSeq = mWriteBehind->nextOrderSeq();
+                uint64_t cur = piece.transfer->firstUntrackedStartOrder.load(std::memory_order_acquire);
+                while (cur == 0 || startSeq < cur)
+                {
+                    if (piece.transfer->firstUntrackedStartOrder.compare_exchange_weak(
+                            cur, startSeq, std::memory_order_acq_rel, std::memory_order_acquire))
+                    {
+                        break;
+                    }
+                }
+            }
+            mWriteBehind->invokePhysicalWriteHook(
+                w.fd, w.pos + piece.offset, piece.transfer->submitOrder, /*isFlush=*/false);
+        }
+        pieceOk = !takeInjectedDiskWriteFailure()
+            && diskWriteAll(
+                w.fd, w.pos + piece.offset, static_cast<std::byte const*>(w.src) + piece.offset, piece.length);
+    }
+    if (!pieceOk)
+    {
+        piece.transfer->ok.store(false, std::memory_order_release);
+        if (mWriteBehind != nullptr)
+        {
+            auto& mutableW = piece.transfer->writes[piece.task];
+            bool firstFailure = false;
+            {
+                std::lock_guard<std::mutex> lock(piece.transfer->untrackedFailMutex);
+                if (!mutableW.untrackedFailurePinned)
+                {
+                    mutableW.untrackedFailurePinned = true;
+                    firstFailure = true;
+                    piece.transfer->hasPinnedUntrackedFailure.store(true, std::memory_order_release);
+                }
+            }
+            mWriteBehind->recordUntrackedWriteFailure(w.fd, w.fileGeneration, w.pos, piece.transfer->submitOrder,
+                firstFailure ? &mutableW.failurePin : nullptr, /*isRepeatPiece=*/!firstFailure);
+        }
+    }
+    return true;
+}
+
+bool DiskIoPoolCore::executeFlushPieceWorker(std::list<Piece>& node) noexcept
+{
+    auto& piece = node.front();
+    uint64_t observedEpoch = 0;
+    DiskPageOpStatus const status
+        = mWriteBehind->tryBeginFlush(piece.flushSlot, piece.flushSeq, piece.flushPage.get(), observedEpoch);
+    if (status == DiskPageOpStatus::kSuperseded)
+    {
+        return true;
+    }
+    if (status == DiskPageOpStatus::kWaitOlder)
+    {
+        parkBlockedPiece(node, /*isWrite=*/true, observedEpoch);
+        return false;
+    }
+
+    waitWriteHold();
+    mWriteBehind->invokePhysicalWriteHook(piece.flushSlot->key.fd, piece.flushSlot->key.pos, piece.flushSeq,
+        /*isFlush=*/true);
+    bool const ok = !takeInjectedDiskWriteFailure()
+        && diskWriteAll(piece.flushSlot->key.fd, piece.flushSlot->key.pos, piece.flushPage->data(),
+            static_cast<ssize_t>(piece.flushPage->size()));
+    ++piece.flushAttempt;
+
+    uint32_t maxAttempts = kDefaultMaxFlushAttempts;
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        maxAttempts = mMaxFlushAttempts;
+    }
+
+    if (ok)
+    {
+        mWriteBehind->endFlush(piece.flushSlot, piece.flushSeq, piece.flushPage.get(), /*written=*/true,
+            /*permanentFailure=*/false);
+        return true;
+    }
+
+    if (piece.flushAttempt < maxAttempts)
+    {
+        mWriteBehind->endFlush(piece.flushSlot, piece.flushSeq, piece.flushPage.get(), /*written=*/false,
+            /*permanentFailure=*/false);
+        requeueFlushRetry(node);
+        return false;
+    }
+
+    TLLM_LOG_ERROR(
+        "[kvCacheManagerV2Utils] async write-behind flush failed after %u attempt(s); keeping staged copy readable\n",
+        piece.flushAttempt);
+    mWriteBehind->endFlush(piece.flushSlot, piece.flushSeq, piece.flushPage.get(), /*written=*/false,
+        /*permanentFailure=*/true);
+    return true;
+}
+
+void DiskIoPoolCore::runWorker() noexcept
+{
+    std::list<Piece> node;
+    for (;;)
+    {
+        bool isWrite = false;
+        {
+            std::unique_lock<std::mutex> lock(mMutex);
+            auto now = std::chrono::steady_clock::now();
+            while (!mStopping && !hasWorkLocked(now))
+            {
+                if (!canStartWriteLocked() || (mFlush.empty() && mBackground.empty()))
+                {
+                    mCv.wait(lock);
+                }
+                else
+                {
+                    auto earliest = std::chrono::steady_clock::time_point::max();
+                    if (!mFlush.empty())
+                    {
+                        earliest = std::min(earliest, earliestFlushReadyAtLocked());
+                    }
+                    if (!mBackground.empty())
+                    {
+                        earliest = std::min(earliest, mBackground.front().queued + mBackgroundDelay);
+                    }
+                    mCv.wait_until(lock, earliest);
+                }
+                now = std::chrono::steady_clock::now();
+            }
+            if (mStopping && !hasWorkLocked(now))
+            {
+                return;
+            }
+            popNextPieceLocked(now, node, isWrite);
+            if (isWrite)
+            {
+                ++mWritersRunning;
+                mPeakWriters = std::max(mPeakWriters, mWritersRunning);
+            }
+        }
+
+        QueueKind const kind = node.front().kind;
+        if (kind == QueueKind::kStage)
+        {
+            runStageTaskWorker(node);
+            continue;
+        }
+        if (kind == QueueKind::kRead)
+        {
+            if (executeReadPieceWorker(node))
+            {
+                auto transfer = std::move(node.front().transfer);
+                node.clear();
+                finishPiece(transfer, /*isWrite=*/false, /*releaseTransfer=*/true);
+            }
+            continue;
+        }
+        if (kind == QueueKind::kFlush)
+        {
+            if (executeFlushPieceWorker(node))
+            {
+                // Release StagedDiskPage and DiskPageSlotState outside mMutex before decrementing mInFlight.
+                node.clear();
+                finishFlushPiece(/*isWrite=*/true);
+            }
+            continue;
+        }
+        if (executeDirectWritePieceWorker(node))
+        {
+            auto transfer = std::move(node.front().transfer);
+            node.clear();
+            finishPiece(transfer, /*isWrite=*/true, /*releaseTransfer=*/true);
+        }
+    }
+}
+
+} // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

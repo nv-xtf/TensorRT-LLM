@@ -234,3 +234,174 @@ class TestSyncHostTierQuota:
         # ...on the global MIN (the most-constrained rank sets the fleet value).
         assert synced_quotas[0] == min(local_quotas)
         assert synced_quotas[0] == local_quotas[0]
+
+
+class TestDiskWriteBehindHostBudget:
+    """Bidirectional T9 host-memory budget coordination between write-behind and auto host sizing."""
+
+    def test_uncommitted_write_behind_counts_once_and_excludes_resident_and_inactive(
+        self, monkeypatch
+    ):
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        # Active positive process cap 4 GiB with 1 GiB already resident -> 3 GiB uncommitted.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 2, 1 * GiB))
+        assert kv2._uncommitted_disk_write_behind_bytes() == 3 * GiB
+
+        # Fully resident staging pool -> 0 uncommitted (already reflected in OS mem_available).
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 4 * GiB))
+        assert kv2._uncommitted_disk_write_behind_bytes() == 0
+
+        # No active positive instances after teardown -> 0 uncommitted even though cap stays sticky.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 0, 0))
+        assert kv2._uncommitted_disk_write_behind_bytes() == 0
+
+    def test_positive_after_auto_host_checks_existing_uncommitted_and_multi_rank(self, monkeypatch):
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        class _FakeMapping:
+            world_size = 1
+
+        class _FakeImpl:
+            def __init__(self, committed: int):
+                self.committed = committed
+
+            def committed_bytes(self, cache_level: int) -> int:
+                assert cache_level == kv2.CACHE_LEVEL1
+                return self.committed
+
+        class _DummyManager:
+            def __init__(self, committed: int):
+                self.impl = _FakeImpl(committed)
+
+        dummy_auto = _DummyManager(committed=2 * GiB)
+        # Host tier committed bytes must come from HostSlotPool backing, NOT live_slab_bytes().
+        monkeypatch.setattr(kv2, "live_slab_bytes", lambda: 0)
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (0, 0, 0))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _mapping: kv2.HostMemoryLimits(
+                local_ranks=2, mem_available=float(40 * GiB), memlock_limit=float("inf")
+            ),
+        )
+
+        # Register an existing live auto-host manager with 12 GiB quota (2 GiB committed -> 10 GiB uncommitted).
+        kv2._register_live_host_tier_quota(dummy_auto, 12 * GiB)
+        try:
+            assert kv2._uncommitted_live_host_tier_bytes() == 10 * GiB
+
+            # When Manager 1's 12 GiB host tier is fully committed (even if slab metadata is tiny),
+            # uncommitted bytes drop to 0 so Manager 2 is not double-charged against OS mem_available.
+            dummy_auto.impl.committed = 12 * GiB
+            assert kv2._uncommitted_live_host_tier_bytes() == 0
+            assert (
+                kv2._check_disk_write_behind_host_budget(4 * GiB, 8 * GiB, 0, _FakeMapping())
+                == 4 * GiB
+            )
+            dummy_auto.impl.committed = 2 * GiB
+
+            # When resizing an existing manager (Q1=10 GiB) alongside another live manager (Q2=12 GiB),
+            # mem_available + R_self - uncommitted_other must equal true_free - Q2 regardless of each
+            # manager's fill progress.
+            dummy_expanding = _DummyManager(committed=0)
+            kv2._register_live_host_tier_quota(dummy_expanding, 10 * GiB)
+            try:
+                true_free = 100 * GiB
+                for r_expanding, r_other in ((10 * GiB, 0), (0, 12 * GiB), (3 * GiB, 4 * GiB)):
+                    dummy_expanding.impl.committed = r_expanding
+                    dummy_auto.impl.committed = r_other
+                    os_mem_available = true_free - (r_expanding + r_other)
+                    effective = (
+                        os_mem_available
+                        + kv2._manager_committed_host_bytes(dummy_expanding)
+                        - kv2._uncommitted_live_host_tier_bytes(exclude=dummy_expanding)
+                    )
+                    assert effective == true_free - 12 * GiB
+            finally:
+                kv2._unregister_live_host_tier_quota(dummy_expanding)
+            dummy_auto.impl.committed = 2 * GiB
+
+            # 2 local ranks x (10 GiB existing + 8 GiB new host + 4 GiB write-behind) = 44 GiB > 40 GiB -> reject.
+            with pytest.raises(ValueError, match="exceeds available host memory"):
+                kv2._check_disk_write_behind_host_budget(4 * GiB, 8 * GiB, 0, _FakeMapping())
+
+            # 2 local ranks x (10 GiB existing + 4 GiB new host + 4 GiB write-behind) = 36 GiB <= 40 GiB -> ok.
+            assert (
+                kv2._check_disk_write_behind_host_budget(4 * GiB, 4 * GiB, 0, _FakeMapping())
+                == 4 * GiB
+            )
+        finally:
+            kv2._unregister_live_host_tier_quota(dummy_auto)
+
+        # Once the auto manager shuts down, the full 40 GiB is available again.
+        assert kv2._uncommitted_live_host_tier_bytes() == 0
+        assert (
+            kv2._check_disk_write_behind_host_budget(4 * GiB, 8 * GiB, 0, _FakeMapping()) == 4 * GiB
+        )
+
+    def test_exhausted_process_reservations_do_not_fall_back_to_device_quota(self):
+        # Discrete GPU (32 GiB quota) with 8 GiB available and 8 GiB already reserved by
+        # live write-behind / another host tier leaves 0 headroom: must return 0 rather than
+        # falling back to the 32 GiB device quota during creation or expansion.
+        assert (
+            _compute_auto_host_tier_quota(
+                32 * GiB,
+                local_ranks=1,
+                mem_available=0.0,
+                memlock_limit=float("inf"),
+                shares_device_memory=False,
+                pins_offloaded_history=False,
+                has_process_reservations=True,
+            )
+            == 0
+        )
+
+        # When mem_available still has positive post-reservation headroom (e.g. 12 GiB -> 6 GiB share)
+        # but RLIMIT_MEMLOCK=0 yields 0, fallback stays capped at the 6 GiB post-reservation headroom.
+        assert (
+            _compute_auto_host_tier_quota(
+                32 * GiB,
+                local_ranks=1,
+                mem_available=float(12 * GiB),
+                memlock_limit=0.0,
+                shares_device_memory=False,
+                pins_offloaded_history=False,
+                has_process_reservations=True,
+            )
+            == 6 * GiB
+        )
+
+    def test_positive_conflict_uses_locked_process_cap_and_integrated_charges_gpu(
+        self, monkeypatch
+    ):
+        from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as kv2
+
+        class _FakeMapping:
+            world_size = 1
+
+        # Existing process cap locked at 4 GiB (1 GiB resident). Requesting 16 GiB must check against
+        # locked 4 GiB (3 GiB uncommitted), not 16 GiB or 20 GiB.
+        monkeypatch.setattr(kv2, "_disk_write_behind_snapshot", lambda: (4 * GiB, 1, 1 * GiB))
+        monkeypatch.setattr(
+            kv2,
+            "get_host_memory_limits",
+            lambda _mapping: kv2.HostMemoryLimits(
+                local_ranks=1, mem_available=float(10 * GiB), memlock_limit=float("inf")
+            ),
+        )
+        assert (
+            kv2._check_disk_write_behind_host_budget(16 * GiB, 6 * GiB, 0, _FakeMapping())
+            == 4 * GiB
+        )
+
+        # On integrated GPUs, gpu_quota shares the same physical pool and must be charged too.
+        with pytest.raises(ValueError, match="exceeds available host memory"):
+            kv2._check_disk_write_behind_host_budget(
+                16 * GiB,
+                6 * GiB,
+                0,
+                _FakeMapping(),
+                gpu_quota=2 * GiB,
+                shares_device_memory=True,
+            )
