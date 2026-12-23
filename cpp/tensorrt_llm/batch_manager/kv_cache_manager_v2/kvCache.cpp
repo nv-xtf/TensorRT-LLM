@@ -1183,6 +1183,10 @@ bool KvCache::prefetch(CacheLevel target, BackgroundPrefetch* background)
     {
         return false;
     }
+    catch (DiskPageFailedError const&)
+    {
+        return false;
+    }
     return true;
 }
 

@@ -528,6 +528,10 @@ void KvCacheManager::clearReusableBlocks()
     }
     mRadixTree->clear();
     ++mReuseStateVersion;
+    if (mStorage != nullptr)
+    {
+        mStorage->discardUnusedDiskStaging();
+    }
 }
 
 uint64_t KvCacheManager::getReuseStateVersion() const
@@ -1554,6 +1558,13 @@ size_t KvCacheManager::getQuota(CacheLevel level) const
     auto const apiLock = lockShared();
     auto const& storage = *mStorage->mLevels.at(level).storage;
     return storage.roundedNumBytes(storage.cacheTier());
+}
+
+size_t KvCacheManager::committedBytes(CacheLevel level) const
+{
+    auto const apiLock = lockShared();
+    auto const& storage = *mStorage->mLevels.at(level).storage;
+    return storage.committedBytes(storage.cacheTier());
 }
 
 // ---- Statistics ----------------------------------------------------------
