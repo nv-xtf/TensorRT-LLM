@@ -1465,6 +1465,8 @@ class KvCacheCreator:
             kv_cache_config.remote_cache_config is not None,
             "disagg_gen_prealloc_tokens":
             kv_cache_config.disagg_gen_prealloc_tokens > 0,
+            "disk_write_behind_mib":
+            kv_cache_config.disk_write_behind_mib > 0,
         }
         for field in _KV_CACHE_HOST_HELPER_FIELDS:
             used_fields[field] = getattr(kv_cache_config, field)

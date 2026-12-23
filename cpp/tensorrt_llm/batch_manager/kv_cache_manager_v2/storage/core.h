@@ -40,6 +40,9 @@
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
 
+struct DiskFileHandle;
+struct DiskWriteBehindInstance;
+
 // ---------------------------------------------------------------------------
 // Slot — represents ownership of one allocated slot in a pool group.
 // Mirrors _storage/_core.py::Slot.
@@ -243,6 +246,7 @@ public:
 
     void expand(SlotCount newNumSlots);
     void prepareForShrink(SlotCount newNumSlots);
+    void abortShrink();
     bool finishShrink();
 
     [[nodiscard]] bool shrinkInProgress() const noexcept
@@ -370,6 +374,12 @@ public:
     //! so a group of one tier may still hold a pool of another.
     [[nodiscard]] virtual CacheTier medium() const noexcept = 0;
 
+    //! Physical bytes currently committed in this pool's backing.
+    [[nodiscard]] virtual size_t committedBytes() const noexcept
+    {
+        return 0;
+    }
+
     //! Block until the backing for every slot up to `slot` exists.
     //!
     //! Only a progressively filled pool has anything to wait for; the rest are backed when
@@ -488,6 +498,11 @@ public:
         return CacheTier::HOST_MEM;
     }
 
+    [[nodiscard]] size_t committedBytes() const noexcept override
+    {
+        return mHostMem.committedBytes();
+    }
+
     //! Blocks until `slot` is backed by physical memory, rethrowing the fill worker's
     //! exception if the fill failed.
     void waitSlotUsable(SlotId slot) const override;
@@ -510,7 +525,8 @@ class DiskSlotPool : public SlotPoolBase
 {
 public:
     // directory: path under which to create the temp file.
-    DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots);
+    DiskSlotPool(std::string const& directory, size_t slotSize, SlotCount numSlots,
+        std::shared_ptr<DiskWriteBehindInstance> writeBehindInstance = nullptr);
     ~DiskSlotPool() override;
 
     SlotCount numSlots() const noexcept override;
@@ -533,8 +549,16 @@ public:
         return mFd;
     }
 
+    [[nodiscard]] uint64_t fileGeneration() const noexcept
+    {
+        return mFileGeneration;
+    }
+
 private:
     int mFd = kBadFileDescriptor;
+    uint64_t mFileGeneration = 0;
+    std::shared_ptr<DiskFileHandle> mFileHandle;
+    std::shared_ptr<DiskWriteBehindInstance> mWriteBehindInstance;
     // Tracks the file size, which only resize() changes: the file is created unlinked and owned
     // solely by this pool, so nothing else can grow or shrink it behind us. Held here because
     // slotAddress() bounds-checks against it on every call, and querying the file would make that
@@ -758,6 +782,19 @@ public:
         return roundedBytesWith(numSlots(), medium);
     }
 
+    [[nodiscard]] size_t committedBytes(CacheTier medium) const noexcept
+    {
+        size_t total = 0;
+        for (auto const& pool : mPools)
+        {
+            if (pool->medium() == medium)
+            {
+                total += pool->committedBytes();
+            }
+        }
+        return total;
+    }
+
 protected:
     friend class KvCacheIntrospection;
 
@@ -888,7 +925,11 @@ public:
 class DiskPoolGroup : public PoolGroupBase
 {
 public:
-    DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory);
+    DiskPoolGroup(SlotCount numSlots, TypedVec<PoolIndex, size_t> const& slotSizeList, std::string const& directory,
+        std::shared_ptr<DiskWriteBehindInstance> writeBehindInstance = nullptr);
+
+    //! After clearing reusable blocks, retire staged pages only if no slot has a live owner.
+    void discardUnusedStaging();
 
     [[nodiscard]] CacheTier cacheTier() const noexcept override
     {
@@ -1033,6 +1074,16 @@ public:
         size_t total = 0;
         for (auto const& pg : mPoolGroups)
             total += pg->roundedNumBytes(medium);
+        return total;
+    }
+
+    [[nodiscard]] size_t committedBytes(CacheTier medium) const noexcept
+    {
+        size_t total = 0;
+        for (auto const& pg : mPoolGroups)
+        {
+            total += pg->committedBytes(medium);
+        }
         return total;
     }
 
@@ -1287,7 +1338,13 @@ class DiskCacheLevelStorage : public CacheLevelStorage
 {
 public:
     DiskCacheLevelStorage(TypedVec<PoolGroupIndex, SlotDesc> const& slotDescList,
-        TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, std::string directory);
+        TypedVec<PoolGroupIndex, SlotCount> const& slotCountList, std::string directory, size_t writeBehindBytes = 0);
+    ~DiskCacheLevelStorage() override;
+
+    void destroy() override;
+
+    //! Retire staged write-behind pages for pool groups with no live slot owners.
+    void discardUnusedStaging();
 
     CacheTier cacheTier() const noexcept override
     {
@@ -1301,6 +1358,7 @@ public:
 
 private:
     std::string mDirectory;
+    std::shared_ptr<DiskWriteBehindInstance> mWriteBehindInstance;
 };
 
 //! A level whose slots are memory other processes donate, reached through one client (remoteMem.h).
