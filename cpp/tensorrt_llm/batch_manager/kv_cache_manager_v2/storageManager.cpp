@@ -756,7 +756,25 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
             mWriteThroughAt[level] = disk->writeThrough && hostAbove;
             hasDiskWriteThrough = hasDiskWriteThrough || mWriteThroughAt[level];
             mColdWriteThrough = mColdWriteThrough || mWriteThroughAt[level];
-            configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
+            bool const asyncActive
+                = configureAsyncDiskIo(static_cast<size_t>(disk->numIoThreads)); // validate() rejects negative values
+            if (disk->writeBehindBytes > 0 && !asyncActive)
+            {
+                if (mLevels[level].storage != nullptr)
+                {
+                    static_cast<DiskCacheLevelStorage&>(*mLevels[level].storage).disableWriteBehind();
+                }
+                TLLM_LOG_WARNING(
+                    "[kvCacheManagerV2] disk tier %d: write_behind_bytes=%lld needs async disk I/O (num_io_threads > "
+                    "0); disabled",
+                    static_cast<int>(level.value()), static_cast<long long>(disk->writeBehindBytes));
+            }
+            else if (disk->writeBehindBytes > 0)
+            {
+                TLLM_LOG_INFO("[kvCacheManagerV2] disk tier %d: write_behind_bytes=%lld process_cap_bytes=%zu",
+                    static_cast<int>(level.value()), static_cast<long long>(disk->writeBehindBytes),
+                    diskWriteBehindProcessCapacityBytes());
+            }
         }
         else if (auto const* remote = std::get_if<RemoteCacheTierConfig>(&config.cacheTiers[level]))
         {
@@ -991,6 +1009,17 @@ StorageManager::~StorageManager()
         // destroy() was skipped or abandoned: a consumer may still read drained ring slots and ring copies may still
         // be queued, so the ring and what they use are leaked with the rest of the teardown.
         _leakHostDropResources();
+    }
+}
+
+void StorageManager::discardUnusedDiskStaging()
+{
+    for (auto const& level : mLevels)
+    {
+        if (level.cacheTier == CacheTier::DISK && level.storage != nullptr)
+        {
+            static_cast<DiskCacheLevelStorage&>(*level.storage).discardUnusedStaging();
+        }
     }
 }
 
@@ -3222,9 +3251,16 @@ bool StorageManager::validateRetainedCopy(Page const& page, CacheLevel level)
         copy.write = std::monostate{};
         if (cacheTier(copy.level) == CacheTier::DISK)
         {
-            Address const address = slotAddress(copy.level, copy.pgIdx, copy.slot.slotId(), PoolIndex{0});
-            if (auto const* disk = std::get_if<DiskAddress>(&address);
-                disk && consumeFailedDiskWrite(disk->fd, disk->pos))
+            bool anyDiskWriteFailed = false;
+            for (auto const& address : mLevels.at(copy.level).storage->slotAddress(copy.pgIdx, copy.slot.slotId()))
+            {
+                if (auto const* disk = std::get_if<DiskAddress>(&address);
+                    disk && consumeFailedDiskWrite(disk->fd, disk->pos))
+                {
+                    anyDiskWriteFailed = true;
+                }
+            }
+            if (anyDiskWriteFailed)
             {
                 TLLM_LOG_WARNING(
                     "[kvCacheManagerV2] discarding a disk copy whose write failed; the page is written again");
@@ -5776,9 +5812,16 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     // numActiveSlots() is a monotone high-water mark of issued ids.
     if (allocator.numActiveSlots() <= newNumSlots)
     {
+        auto shrinkGuard = FuncGuard(
+            [&]()
+            {
+                Poison::set("StorageManager::shrinkPoolGroup",
+                    "exception left SlotAllocator and pool backing inconsistent during shrink");
+            });
         allocator.prepareForShrink(newNumSlots);
         allocator.finishShrink();
         pg.resizePools(newNumSlots, localityDomainId);
+        shrinkGuard.cancel();
         return;
     }
 
@@ -5812,8 +5855,11 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
         throw OutOfPagesError("Not enough slots to hold all persistent pages");
     }
 
-    // Mark the allocator for shrink.
+    // Mark the allocator for shrink. If eviction, defragmentation, preflight rejection
+    // (such as DiskPageFailedError), or overflow event sync aborts before capacity commit,
+    // roll back the allocator's target capacity and overflow list without allocating.
     allocator.prepareForShrink(newNumSlots);
+    auto abortShrinkGuard = FuncGuard([&]() noexcept { allocator.abortShrink(); });
 
     // Calculate minimum number of lowest-priority pages to evict.
     // Need numEvictedOverflowSlots because evicted overflow pages won't become free,
@@ -5861,9 +5907,22 @@ void StorageManager::shrinkPoolGroup(CacheLevel level, PoolGroupIndex pgIdx, Slo
     TLLM_CHECK_DEBUG_WITH_INFO(allocator.numOverflowSlots() == allocator.numActiveSlots() - allocator.targetCapacity(),
         "Post-defrag overflow slot count mismatch");
 
-    // Finalize shrink and resize pools.
-    allocator.finishShrink();
+    // Validate overflow accounting and synchronize overflow events while abortShrinkGuard is still armed.
+    // Once commitShrinkNoexcept() lowers allocator capacity, an exception in resizePools leaves allocator
+    // and backing mismatched and poisons the manager.
+    allocator.prepareFinishShrink();
+    abortShrinkGuard.cancel();
+    auto finishShrinkGuard = FuncGuard(
+        [&]() noexcept
+        {
+            Poison::set("StorageManager::shrinkPoolGroup",
+                "exception left SlotAllocator and pool backing inconsistent during shrink");
+        });
+    allocator.commitShrinkNoexcept();
     pg.resizePools(newNumSlots, localityDomainId);
+    finishShrinkGuard.cancel();
+    allocator.compactRecycledStorage();
+    allocator.scrubEvents();
 }
 
 SlotCount StorageManager::shrinkPoolGroupTailNoRelocate(
